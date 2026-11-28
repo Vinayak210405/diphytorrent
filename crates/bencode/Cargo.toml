@@ -1,0 +1,13 @@
+[package]
+name = "diphy-bencode"
+description = "Strict bencode decoder/encoder with raw-span lookup for info-hash computation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "bencode"
+
+[lints]
+workspace = true

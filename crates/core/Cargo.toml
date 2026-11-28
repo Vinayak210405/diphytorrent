@@ -1,0 +1,15 @@
+[package]
+name = "diphy-core"
+description = "Diphytorrent engine core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bencode.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
