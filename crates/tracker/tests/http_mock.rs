@@ -237,8 +237,22 @@ async fn connection_refused() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let err = client(2000)
+    // Long enough that Windows (which retries a closed port for ~2 s) gets
+    // to the real "refused" error.
+    let err = client(10_000)
         .announce(&format!("http://127.0.0.1:{port}/announce"), &request())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TrackerError::Connect(_)), "{err}");
+}
+
+#[tokio::test]
+async fn connect_timeout_is_a_connect_error() {
+    // 10.255.255.1 is a non-routable address: SYNs go nowhere, so the
+    // connect itself times out. That must surface as `Connect`, not as a
+    // generic request `Timeout`.
+    let err = client(300)
+        .announce("http://10.255.255.1:6969/announce", &request())
         .await
         .unwrap_err();
     assert!(matches!(err, TrackerError::Connect(_)), "{err}");

@@ -111,10 +111,21 @@ impl HttpTracker {
     }
 
     fn map_err(&self, e: reqwest::Error) -> TrackerError {
-        if e.is_timeout() {
+        // Check `is_connect` first: a connect *timeout* is both, and should
+        // be reported as a connection problem. (On Windows a closed port is
+        // retried for ~2 s instead of refused instantly, so this case is
+        // common there.)
+        if e.is_connect() {
+            if e.is_timeout() {
+                TrackerError::Connect(format!(
+                    "timed out after {} s while connecting",
+                    self.config.connect_timeout.as_secs_f64()
+                ))
+            } else {
+                TrackerError::Connect(error_chain(&e))
+            }
+        } else if e.is_timeout() {
             TrackerError::Timeout(self.config.request_timeout.as_secs())
-        } else if e.is_connect() {
-            TrackerError::Connect(error_chain(&e))
         } else {
             TrackerError::Http(error_chain(&e))
         }
