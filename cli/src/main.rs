@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use diphy_core::Metainfo;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+mod peers;
 
 #[derive(Parser)]
 #[command(
@@ -24,17 +26,68 @@ enum Command {
         #[arg(long)]
         files: bool,
     },
+    /// Ask the torrent's trackers for peers (HTTP/HTTPS trackers only, for now).
+    Peers {
+        /// Path to the .torrent file
+        torrent: PathBuf,
+        /// Query every tracker instead of stopping at the first that answers
+        #[arg(long)]
+        all: bool,
+        /// Port we tell trackers we listen on
+        #[arg(long, default_value_t = 6881)]
+        port: u16,
+        /// How many peers to ask each tracker for
+        #[arg(long, default_value_t = 50)]
+        numwant: u32,
+        /// Show at most this many peers per tracker (0 = all)
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Seconds to wait for each tracker
+        #[arg(long, default_value_t = 20)]
+        timeout: u64,
+        /// Print the full announce URL and extra details
+        #[arg(short, long)]
+        verbose: bool,
+    },
 }
 
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Info { torrent, files } => info(&torrent, files),
+        Command::Peers {
+            torrent,
+            all,
+            port,
+            numwant,
+            limit,
+            timeout,
+            verbose,
+        } => {
+            let m = load(&torrent)?;
+            let opts = peers::Options {
+                all,
+                port,
+                numwant,
+                limit,
+                timeout_secs: timeout,
+                verbose,
+            };
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("starting async runtime")?
+                .block_on(peers::run(&m, &opts))
+        }
     }
 }
 
-fn info(path: &PathBuf, list_files: bool) -> Result<()> {
+fn load(path: &Path) -> Result<Metainfo> {
     let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let m = Metainfo::from_bytes(&data).with_context(|| format!("parsing {}", path.display()))?;
+    Metainfo::from_bytes(&data).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn info(path: &Path, list_files: bool) -> Result<()> {
+    let m = load(path)?;
     let i = &m.info;
 
     println!("Name:          {}", i.name);
@@ -91,7 +144,7 @@ fn info(path: &PathBuf, list_files: bool) -> Result<()> {
     Ok(())
 }
 
-fn human_bytes(n: u64) -> String {
+pub(crate) fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = n as f64;
     let mut u = 0;
