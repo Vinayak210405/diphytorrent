@@ -250,12 +250,25 @@ async fn connection_refused() {
 async fn connect_timeout_is_a_connect_error() {
     // 10.255.255.1 is a non-routable address: SYNs go nowhere, so the
     // connect itself times out. That must surface as `Connect`, not as a
-    // generic request `Timeout`.
-    let err = client(300)
+    // generic request `Timeout`. As in real use, the connect timeout is
+    // shorter than the whole-request timeout.
+    let client = HttpTracker::new(HttpTrackerConfig {
+        connect_timeout: Duration::from_millis(300),
+        request_timeout: Duration::from_secs(10),
+        ..HttpTrackerConfig::default()
+    })
+    .unwrap();
+    let t0 = std::time::Instant::now();
+    let err = client
         .announce("http://10.255.255.1:6969/announce", &request())
         .await
         .unwrap_err();
     assert!(matches!(err, TrackerError::Connect(_)), "{err}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        t0.elapsed()
+    );
 }
 
 #[tokio::test]
