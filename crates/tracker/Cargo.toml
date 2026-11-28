@@ -1,0 +1,21 @@
+[package]
+name = "diphy-tracker"
+description = "Tracker announce clients (HTTP now, UDP later)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bencode.workspace = true
+diphy-core.workspace = true
+thiserror.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

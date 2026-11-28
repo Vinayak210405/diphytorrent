@@ -11,6 +11,7 @@ repository.workspace = true
 bencode.workspace = true
 sha1.workspace = true
 thiserror.workspace = true
+getrandom.workspace = true
 
 [lints]
 workspace = true
