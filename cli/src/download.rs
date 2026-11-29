@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use diphy_core::{Metainfo, PeerId};
-use diphy_engine::{EngineConfig, Phase, Progress, download};
+use diphy_engine::{EngineConfig, Phase, Progress, download, listen};
 use diphy_tracker::{
     AnnounceRequest, DEFAULT_RETRY_DELAYS, Event, HttpTracker, HttpTrackerConfig, TrackerKind,
     tracker_kind,
@@ -25,6 +25,12 @@ use crate::human_bytes;
 
 pub struct Options {
     pub out_dir: PathBuf,
+    /// Port to accept peer connections on (falls back to the next free one).
+    pub port: u16,
+    /// Keep uploading after the download completes, until Ctrl+C.
+    pub seed: bool,
+    /// Upload limit in KiB/s; 0 = unlimited.
+    pub max_upload_kib: u64,
     pub max_peers: usize,
     pub numwant: u32,
     pub recheck: bool,
@@ -59,6 +65,31 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
         human_bytes(info.piece_length)
     );
     println!("Saving to: {}", opts.out_dir.display());
+
+    // Listen for incoming peers (IPv4 + IPv6). Without this we can still
+    // upload over connections we open ourselves.
+    let (listeners, port) = match listen::bind(opts.port, 10) {
+        Ok((l, p)) => {
+            let fams = if l.len() > 1 { "IPv4 + IPv6" } else { "IPv4" };
+            println!("Listening: port {p} ({fams})");
+            if p != opts.port {
+                println!("           (port {} was busy)", opts.port);
+            }
+            (l, p)
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: can't listen for incoming peers ({e}); continuing with outgoing connections only"
+            );
+            (Vec::new(), opts.port)
+        }
+    };
+    if opts.max_upload_kib > 0 {
+        println!("Upload:    limited to {} KiB/s", opts.max_upload_kib);
+    }
+    if opts.seed {
+        println!("Seeding:   will keep uploading after the download completes");
+    }
     println!("Press Ctrl+C to stop; run the same command again to resume.\n");
 
     let (peer_tx, peer_rx) = mpsc::channel::<SocketAddr>(4096);
@@ -85,6 +116,7 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
     let trackers = tokio::spawn(tracker_loop(
         m.clone(),
         peer_id,
+        port,
         opts.numwant,
         peer_tx,
         prog_rx.clone(),
@@ -95,9 +127,21 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
     let cfg = EngineConfig {
         max_peers: opts.max_peers.max(1),
         force_recheck: opts.recheck,
+        seed: opts.seed,
+        max_upload_rate: (opts.max_upload_kib > 0).then(|| opts.max_upload_kib * 1024),
         ..EngineConfig::default()
     };
-    let result = download(m, &opts.out_dir, peer_id.0, cfg, peer_rx, stop_rx, prog_tx).await;
+    let result = download(
+        m,
+        &opts.out_dir,
+        peer_id.0,
+        cfg,
+        peer_rx,
+        stop_rx,
+        prog_tx,
+        listeners,
+    )
+    .await;
 
     // Stop the side tasks; the tracker loop says `stopped` to each tracker.
     let _ = stop_tx.send(true);
@@ -108,7 +152,17 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
 
     let summary = result.context("download failed")?;
     let secs = summary.elapsed.as_secs_f64().max(0.001);
-    if summary.complete {
+    if summary.complete && opts.seed {
+        println!("\nSEEDING STOPPED: all data present and SHA-1 verified");
+        println!("  data:       {}", summary.path.display());
+        if summary.downloaded > 0 {
+            println!(
+                "  downloaded: {} in {} before seeding",
+                human_bytes(summary.downloaded),
+                fmt_duration(summary.elapsed)
+            );
+        }
+    } else if summary.complete {
         println!("\nCOMPLETE: every piece downloaded and SHA-1 verified");
         println!("  saved to:   {}", summary.path.display());
         if summary.resumed_pieces > 0 {
@@ -127,6 +181,13 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
         let pct = 100.0 * last.bytes_have as f64 / last.total_bytes.max(1) as f64;
         println!("\nSTOPPED at {pct:.1}%: progress saved. Run the same command to continue.");
         println!("  this run:   {}", human_bytes(summary.downloaded));
+    }
+    if summary.uploaded > 0 {
+        println!(
+            "  uploaded:   {} to other peers (ratio {:.2})",
+            human_bytes(summary.uploaded),
+            summary.uploaded as f64 / last.total_bytes.max(1) as f64
+        );
     }
     if summary.hash_failures > 0 {
         println!(
@@ -154,6 +215,7 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
 fn announce_request(
     m: &Metainfo,
     peer_id: PeerId,
+    port: u16,
     numwant: u32,
     p: &Progress,
     event: Option<Event>,
@@ -161,8 +223,8 @@ fn announce_request(
     AnnounceRequest {
         info_hash: m.info_hash,
         peer_id,
-        port: 6881,
-        uploaded: 0,
+        port,
+        uploaded: p.uploaded,
         downloaded: p.downloaded,
         left: if p.total_bytes > 0 {
             p.total_bytes - p.bytes_have
@@ -178,9 +240,11 @@ fn announce_request(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn tracker_loop(
     m: Metainfo,
     peer_id: PeerId,
+    port: u16,
     numwant: u32,
     peer_tx: mpsc::Sender<SocketAddr>,
     prog_rx: watch::Receiver<Progress>,
@@ -216,13 +280,39 @@ async fn tracker_loop(
             "warning: no HTTP/HTTPS trackers in this torrent (UDP trackers and DHT aren't built yet)"
         );
     }
-    let mut completed_sent = false;
+    // Wait until existing data has been checked: until then we don't know
+    // how much is `left`, and a seed must not announce itself as a leecher.
+    let mut wait_rx = prog_rx.clone();
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        if !matches!(
+            wait_rx.borrow().phase,
+            Phase::Starting | Phase::Checking { .. }
+        ) {
+            break;
+        }
+        tokio::select! {
+            r = wait_rx.changed() => if r.is_err() { return },
+            _ = stop_rx.changed() => {}
+        }
+    }
+    // `completed` is only for a download that finished during this run; a
+    // seed that started complete never sends it (trackers count it as a
+    // finished download).
+    let started_complete = {
+        let p = prog_rx.borrow();
+        p.total_bytes > 0 && p.bytes_have == p.total_bytes
+    };
+    let mut completed_sent = started_complete;
 
     loop {
         let p = prog_rx.borrow().clone();
         let now = Instant::now();
         let low_on_peers = p.peers_v4 + p.peers_v6 < 10;
-        let just_completed = p.phase == Phase::Complete && !completed_sent;
+        let finished = matches!(p.phase, Phase::Complete | Phase::Seeding);
+        let just_completed = finished && !completed_sent;
 
         // Announce to every due tracker at the same time, so one slow or
         // dead tracker can't delay the others.
@@ -245,7 +335,7 @@ async fn tracker_loop(
             } else {
                 None
             };
-            let mut req = announce_request(&m, peer_id, numwant, &p, event);
+            let mut req = announce_request(&m, peer_id, port, numwant, &p, event);
             req.tracker_id = slot.tracker_id.clone();
             let url = slot.url.clone();
             calls.spawn(async move {
@@ -312,13 +402,13 @@ async fn tracker_loop(
     // download can complete between two loop iterations), send `completed`
     // first, then `stopped`.
     let p = prog_rx.borrow().clone();
-    let report_completed = p.phase == Phase::Complete && !completed_sent;
+    let report_completed = matches!(p.phase, Phase::Complete | Phase::Seeding) && !completed_sent;
     let mut byes = tokio::task::JoinSet::new();
     for slot in slots.into_iter().filter(|s| s.started_ok) {
         let Some(client) = slot.client else { continue };
-        let mut done_req = announce_request(&m, peer_id, 0, &p, Some(Event::Completed));
+        let mut done_req = announce_request(&m, peer_id, port, 0, &p, Some(Event::Completed));
         done_req.tracker_id = slot.tracker_id.clone();
-        let mut stop_req = announce_request(&m, peer_id, 0, &p, Some(Event::Stopped));
+        let mut stop_req = announce_request(&m, peer_id, port, 0, &p, Some(Event::Stopped));
         stop_req.tracker_id = slot.tracker_id;
         byes.spawn(async move {
             let t = Duration::from_secs(5);
@@ -334,6 +424,7 @@ async fn tracker_loop(
 async fn print_progress(mut rx: watch::Receiver<Progress>, verbose: bool) {
     let interactive = std::io::stderr().is_terminal() && !verbose;
     let mut last_line = Instant::now() - Duration::from_secs(60);
+    let mut announced_seeding = false;
     while rx.changed().await.is_ok() {
         let p = rx.borrow().clone();
         let line = match p.phase {
@@ -351,21 +442,38 @@ async fn print_progress(mut rx: watch::Receiver<Progress>, verbose: bool) {
                     "-".into()
                 };
                 format!(
-                    "[{pct:5.1}%] {} / {} | {}/s | peers {} (v4 {}, v6 {}) | ETA {eta}{}",
+                    "[{pct:5.1}%] {} / {} | down {}/s up {}/s | peers {} (v4 {}, v6 {}) | ETA {eta}{}",
                     human_bytes(p.bytes_have),
                     human_bytes(p.total_bytes),
                     human_bytes(p.rate as u64),
+                    human_bytes(p.upload_rate as u64),
                     p.peers_v4 + p.peers_v6,
                     p.peers_v4,
                     p.peers_v6,
                     if p.endgame { " | endgame" } else { "" }
                 )
             }
+            Phase::Seeding => format!(
+                "[Seeding] uploaded {} (ratio {:.2}) | up {}/s | peers {} (v4 {}, v6 {})",
+                human_bytes(p.uploaded),
+                p.uploaded as f64 / p.total_bytes.max(1) as f64,
+                human_bytes(p.upload_rate as u64),
+                p.peers_v4 + p.peers_v6,
+                p.peers_v4,
+                p.peers_v6,
+            ),
         };
         let mut err = std::io::stderr().lock();
+        if p.phase == Phase::Seeding && !announced_seeding {
+            announced_seeding = true;
+            let _ = writeln!(
+                err,
+                "\nDownload complete and verified. Seeding until Ctrl+C..."
+            );
+        }
         if interactive {
             // Overwrite the same line; pad to erase a longer previous line.
-            let _ = write!(err, "\r{line:<100}");
+            let _ = write!(err, "\r{line:<110}");
             let _ = err.flush();
         } else if last_line.elapsed() >= Duration::from_secs(5) {
             // Logs and pipes: a line every few seconds instead of \r updates.

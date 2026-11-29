@@ -524,3 +524,40 @@ async fn tcp_refused_is_a_connect_error() {
     let r = connect_tcp(addr, Duration::from_secs(10)).await;
     assert!(matches!(r, Err(PeerError::Connect(_))), "{:?}", r.err());
 }
+
+#[tokio::test]
+async fn accept_handshake_checks_before_replying() {
+    // Right torrent: we reply with our handshake.
+    let (mut them, us) = duplex(1024);
+    let ours = Handshake::new(INFO_HASH, OUR_ID);
+    let server = tokio::spawn(async move {
+        PeerConn::accept_handshake(us, &ours, NUM_PIECES, Duration::from_secs(2)).await
+    });
+    them.write_all(&Handshake::new(INFO_HASH, THEIR_ID).encode())
+        .await
+        .unwrap();
+    let mut reply = [0u8; 68];
+    them.read_exact(&mut reply).await.unwrap();
+    assert_eq!(Handshake::decode(&reply).unwrap().peer_id, OUR_ID);
+    assert_eq!(server.await.unwrap().unwrap().remote.peer_id, THEIR_ID);
+
+    // Wrong torrent: rejected, and we never reveal our handshake.
+    let (mut them, us) = duplex(1024);
+    let ours = Handshake::new(INFO_HASH, OUR_ID);
+    let server = tokio::spawn(async move {
+        PeerConn::accept_handshake(us, &ours, NUM_PIECES, Duration::from_secs(2)).await
+    });
+    them.write_all(&Handshake::new([0x11; 20], THEIR_ID).encode())
+        .await
+        .unwrap();
+    assert!(matches!(
+        server.await.unwrap(),
+        Err(PeerError::InfoHashMismatch)
+    ));
+    let mut buf = [0u8; 1];
+    assert_eq!(
+        them.read(&mut buf).await.unwrap(),
+        0,
+        "must not reply to the wrong torrent"
+    );
+}
