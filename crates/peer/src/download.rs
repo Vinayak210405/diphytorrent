@@ -99,7 +99,8 @@ pub async fn download_piece<S: AsyncRead + AsyncWrite + Unpin>(
     let mut peer_choking = true;
     let mut am_interested = false;
     let mut stats = DownloadStats::default();
-    let mut first_message = true;
+    let mut bitfield_received = false;
+    let mut first_seen: Option<&'static str> = None;
 
     let mut last_progress = Instant::now();
     let mut last_sent = Instant::now();
@@ -132,7 +133,7 @@ pub async fn download_piece<S: AsyncRead + AsyncWrite + Unpin>(
             }
         };
 
-        let was_first = std::mem::replace(&mut first_message, false);
+        first_seen.get_or_insert(msg_name(&msg));
         match msg {
             Message::KeepAlive => {}
             Message::Choke => {
@@ -166,13 +167,25 @@ pub async fn download_piece<S: AsyncRead + AsyncWrite + Unpin>(
                     last_progress = Instant::now();
                 }
             }
+            // BEP 3 says the bitfield comes first, but real clients sometimes
+            // send a keep-alive or `have` before it (seen in the wild). Accept
+            // one bitfield at any point, merge earlier `have`s into it, and
+            // reject only a second bitfield.
             Message::Bitfield(bytes) => {
-                if !was_first {
-                    return Err(PeerError::Protocol(
-                        "bitfield sent after other messages".into(),
-                    ));
+                if bitfield_received {
+                    return Err(PeerError::Protocol(format!(
+                        "second bitfield (first message was {})",
+                        first_seen.unwrap_or("?")
+                    )));
                 }
-                peer_has = Bitfield::from_bytes(&bytes, job.num_pieces)?;
+                bitfield_received = true;
+                let mut incoming = Bitfield::from_bytes(&bytes, job.num_pieces)?;
+                for i in 0..job.num_pieces {
+                    if peer_has.has(i) {
+                        incoming.set(i);
+                    }
+                }
+                peer_has = incoming;
                 stats.peer_pieces = peer_has.count();
                 if peer_has.has(job.index) {
                     last_progress = Instant::now();
@@ -249,5 +262,22 @@ pub async fn download_piece<S: AsyncRead + AsyncWrite + Unpin>(
                 last_sent = Instant::now();
             }
         }
+    }
+}
+
+fn msg_name(m: &Message) -> &'static str {
+    match m {
+        Message::KeepAlive => "keep-alive",
+        Message::Choke => "choke",
+        Message::Unchoke => "unchoke",
+        Message::Interested => "interested",
+        Message::NotInterested => "not interested",
+        Message::Have(_) => "have",
+        Message::Bitfield(_) => "bitfield",
+        Message::Request { .. } => "request",
+        Message::Piece { .. } => "piece",
+        Message::Cancel { .. } => "cancel",
+        Message::Port(_) => "port",
+        Message::Unknown { .. } => "an extension message",
     }
 }

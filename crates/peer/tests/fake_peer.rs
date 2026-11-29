@@ -65,6 +65,9 @@ struct Script {
     stall_after: Option<usize>,
     oversized_frame: bool,
     second_bitfield: bool,
+    /// Send keep-alive, port, an extension message and `have`s *before*
+    /// the bitfield (seen from real clients).
+    chatter_before_bitfield: bool,
     unsolicited_block: bool,
 }
 
@@ -114,6 +117,22 @@ async fn fake_seeder<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, sc: Script) {
         for i in (0..NUM_PIECES).filter(|&i| i != INDEX) {
             bf.set(i);
         }
+    }
+    if sc.chatter_before_bitfield {
+        let mut n = Vec::new();
+        Message::KeepAlive.encode_into(&mut n);
+        Message::Port(6881).encode_into(&mut n);
+        Message::Unknown {
+            id: 20,
+            payload: b"d1:md11:ut_metadatai1eee".to_vec(),
+        }
+        .encode_into(&mut n);
+        // The piece we want is announced only by this early `have`; the
+        // bitfield below leaves it out. Both must be merged.
+        Message::Have(INDEX).encode_into(&mut n);
+        write(&mut s, &n, sc.trickle).await;
+        bf = Bitfield::empty(NUM_PIECES);
+        bf.set(0);
     }
     if !sc.no_bitfield {
         let mut bytes = bf.as_bytes().to_vec();
@@ -230,13 +249,15 @@ async fn fake_seeder<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, sc: Script) {
 }
 
 async fn run(sc: Script) -> Result<Vec<u8>, PeerError> {
+    run_with_stats(sc).await.map(|(d, _)| d)
+}
+
+async fn run_with_stats(sc: Script) -> Result<(Vec<u8>, diphy_peer::DownloadStats), PeerError> {
     let (client, server) = duplex(64 * 1024);
     tokio::spawn(fake_seeder(server, sc));
     let ours = Handshake::new(INFO_HASH, OUR_ID);
     let mut conn = PeerConn::handshake(client, &ours, NUM_PIECES, Duration::from_secs(2)).await?;
-    download_piece(&mut conn, &job(), &fast_cfg())
-        .await
-        .map(|(d, _)| d)
+    download_piece(&mut conn, &job(), &fast_cfg()).await
 }
 
 #[tokio::test]
@@ -343,6 +364,18 @@ async fn bad_bitfield_rejected() {
         ..Default::default()
     };
     assert!(matches!(run(sc).await, Err(PeerError::Protocol(_))));
+}
+
+#[tokio::test]
+async fn accepts_chatter_before_bitfield_and_merges_haves() {
+    let sc = Script {
+        chatter_before_bitfield: true,
+        ..Default::default()
+    };
+    let (data, stats) = run_with_stats(sc).await.unwrap();
+    assert_eq!(data, piece_data());
+    // Piece 0 from the bitfield + piece INDEX from the earlier `have`.
+    assert_eq!(stats.peer_pieces, 2);
 }
 
 #[tokio::test]
