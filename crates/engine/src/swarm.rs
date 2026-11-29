@@ -6,20 +6,23 @@
 use diphy_core::Metainfo;
 use diphy_peer::Bitfield;
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::choker::{PeerRates, choose_unchoked, pick_optimistic};
 use crate::picker::{CompletedPiece, PeerKey, Picker};
+use crate::ratelimit::RateLimiter;
 use crate::resume::{ResumeData, resume_path};
-use crate::session::{self, Ctrl, Exit, SessionStats};
+use crate::session::{self, Ctrl, Exit, Origin, SessionStats};
 use crate::storage::{Storage, file_paths, sanitize_component};
 
 #[derive(Debug, Clone)]
@@ -48,6 +51,16 @@ pub struct EngineConfig {
     pub max_failures: u32,
     /// Ignore resume data and hash every piece on disk.
     pub force_recheck: bool,
+    /// Keep running and uploading after the download completes.
+    pub seed: bool,
+    /// Peers we upload to at once (including one optimistic slot).
+    pub upload_slots: usize,
+    /// Upload limit in bytes/s; `None` = unlimited.
+    pub max_upload_rate: Option<u64>,
+    /// How often the choker re-ranks peers.
+    pub choke_interval: Duration,
+    /// How often the optimistic unchoke rotates.
+    pub optimistic_interval: Duration,
 }
 
 impl Default for EngineConfig {
@@ -68,6 +81,11 @@ impl Default for EngineConfig {
             retry_backoff: Duration::from_secs(60),
             max_failures: 3,
             force_recheck: false,
+            seed: false,
+            upload_slots: 4,
+            max_upload_rate: None,
+            choke_interval: Duration::from_secs(10),
+            optimistic_interval: Duration::from_secs(30),
         }
     }
 }
@@ -90,6 +108,8 @@ pub enum Phase {
         total: u32,
     },
     Downloading,
+    /// Download finished; uploading to others.
+    Seeding,
     Complete,
     Stopping,
 }
@@ -115,6 +135,10 @@ pub struct Progress {
     /// Addresses known and not banned.
     pub known_peers: usize,
     pub endgame: bool,
+    /// Bytes uploaded this session.
+    pub uploaded: u64,
+    /// Upload bytes per second, smoothed.
+    pub upload_rate: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +152,7 @@ pub struct Summary {
     pub path: PathBuf,
     /// How sessions ended, by category.
     pub exits: BTreeMap<&'static str, u32>,
+    pub uploaded: u64,
 }
 
 pub(crate) enum VerifyMsg {
@@ -150,6 +175,13 @@ pub(crate) struct Shared {
     pub connected_v4: AtomicUsize,
     pub connected_v6: AtomicUsize,
     pub complete: AtomicBool,
+    pub storage: Arc<Storage>,
+    pub upload_limit: RateLimiter,
+    pub uploaded: AtomicU64,
+    /// Peer ids we're connected to (one connection per peer).
+    pub peer_ids: Mutex<HashSet<[u8; 20]>>,
+    /// Latest rates per session, for the choker.
+    pub rates: Mutex<HashMap<PeerKey, PeerRates>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -178,8 +210,13 @@ struct PeerEntry {
     failures: u32,
 }
 
-/// Download `meta` into `out_dir`. Returns when the torrent is complete or
-/// `shutdown` becomes true. Resume data is saved either way.
+/// Download `meta` into `out_dir`, uploading to peers along the way.
+/// Returns when the torrent is complete (or, with `cfg.seed`, only when
+/// `shutdown` becomes true). Resume data is saved either way.
+///
+/// `listeners` accept incoming connections (see [`crate::listen::bind`]);
+/// pass an empty list to only make outgoing connections.
+#[allow(clippy::too_many_arguments)]
 pub async fn download(
     meta: &Metainfo,
     out_dir: &Path,
@@ -188,6 +225,7 @@ pub async fn download(
     mut peer_rx: mpsc::Receiver<SocketAddr>,
     mut shutdown: watch::Receiver<bool>,
     progress_tx: watch::Sender<Progress>,
+    listeners: Vec<TcpListener>,
 ) -> Result<Summary, EngineError> {
     let started = Instant::now();
     let info = &meta.info;
@@ -242,6 +280,7 @@ pub async fn download(
                         resumed_pieces: 0,
                         path,
                         exits: BTreeMap::new(),
+                        uploaded: 0,
                     });
                 }
             }
@@ -273,6 +312,11 @@ pub async fn download(
         connected_v4: AtomicUsize::new(0),
         connected_v6: AtomicUsize::new(0),
         complete: AtomicBool::new(false),
+        storage: storage.clone(),
+        upload_limit: RateLimiter::new(cfg.max_upload_rate),
+        uploaded: AtomicU64::new(0),
+        peer_ids: Mutex::new(HashSet::new()),
+        rates: Mutex::new(HashMap::new()),
     });
 
     // ---- verifier: hash, write, mark ---------------------------------------
@@ -299,10 +343,52 @@ pub async fn download(
     let mut last_save = Instant::now();
     let mut last_downloaded = 0u64;
     let mut peer_rx_open = true;
+    let mut last_uploaded = 0u64;
+
+    // Incoming connections: one accept task per listener (IPv4, IPv6).
+    let (incoming_tx, mut incoming_rx) = mpsc::channel::<(TcpStream, SocketAddr)>(64);
+    let mut acceptors = JoinSet::new();
+    for l in listeners {
+        let tx = incoming_tx.clone();
+        acceptors.spawn(async move {
+            loop {
+                match l.accept().await {
+                    Ok(conn) => {
+                        if tx.send(conn).await.is_err() {
+                            return;
+                        }
+                    }
+                    // e.g. too many open files: back off briefly.
+                    Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                }
+            }
+        });
+    }
+    drop(incoming_tx);
+
+    // Choker state.
+    let mut unchoked: HashSet<PeerKey> = HashSet::new();
+    let mut optimistic: Option<PeerKey> = None;
+    let mut last_choke = Instant::now() - cfg.choke_interval;
+    let mut last_optimistic = Instant::now() - cfg.optimistic_interval;
+    let mut seeding = false;
+    let mut rng_state = u64::from_le_bytes(our_id[12..20].try_into().expect("8 bytes")) | 1;
 
     let complete = loop {
         if shared.picker.lock().expect("picker lock").is_complete() {
-            break true;
+            if !cfg.seed {
+                break true;
+            }
+            if !seeding {
+                // Switch to seeding: sessions now only upload, and drop
+                // peers that are complete too.
+                seeding = true;
+                shared.complete.store(true, Ordering::Relaxed);
+                let have = shared.picker.lock().expect("picker lock").have().clone();
+                save_resume(&storage, &resume_file, info_hash, &have, &file_sizes).await?;
+                progress.phase = Phase::Seeding;
+                let _ = progress_tx.send(progress.clone());
+            }
         }
         if fatal.lock().expect("fatal lock").is_some() || *shutdown.borrow() {
             break false;
@@ -339,12 +425,27 @@ pub async fn download(
                 .insert(key, ctrl_tx);
             let sh = shared.clone();
             active.spawn(async move {
-                let (exit, stats) = session::run(addr, key, sh, ctrl_rx).await;
+                let (exit, stats) = session::run(Origin::Outgoing(addr), key, sh, ctrl_rx).await;
                 (key, addr, exit, stats)
             });
         }
 
         tokio::select! {
+            Some((stream, addr)) = incoming_rx.recv() => {
+                // A little headroom over max_peers for incoming peers; past
+                // that, just close the connection.
+                if active.len() < cfg.max_peers + 5 {
+                    let key = next_key;
+                    next_key += 1;
+                    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+                    shared.sessions.lock().expect("sessions lock").insert(key, ctrl_tx);
+                    let sh = shared.clone();
+                    active.spawn(async move {
+                        let (exit, stats) = session::run(Origin::Incoming(stream, addr), key, sh, ctrl_rx).await;
+                        (key, addr, exit, stats)
+                    });
+                }
+            }
             a = peer_rx.recv(), if peer_rx_open => match a {
                 Some(addr) => {
                     if addr.port() != 0 && !peers.contains_key(&addr) {
@@ -390,8 +491,57 @@ pub async fn download(
                 let instant = (downloaded - last_downloaded) as f64;
                 last_downloaded = downloaded;
                 progress.rate = if progress.rate == 0.0 { instant } else { progress.rate * 0.7 + instant * 0.3 };
+                let uploaded = shared.uploaded.load(Ordering::Relaxed);
+                let up_instant = (uploaded - last_uploaded) as f64;
+                last_uploaded = uploaded;
+                progress.upload_rate = progress.upload_rate * 0.7 + up_instant * 0.3;
                 fill_progress(&mut progress, &shared, &hash_failures, &peers, active.len());
-                progress.phase = Phase::Downloading;
+                progress.phase = if seeding { Phase::Seeding } else { Phase::Downloading };
+
+                // ---- choker ----
+                let rates: Vec<PeerRates> = shared.rates.lock().expect("rates lock").values().copied().collect();
+                let interested: HashSet<PeerKey> = rates.iter().filter(|r| r.interested).map(|r| r.key).collect();
+                let regular_slots = cfg.upload_slots.saturating_sub(1).max(1);
+                if now.duration_since(last_optimistic) >= cfg.optimistic_interval
+                    || optimistic.is_some_and(|o| !interested.contains(&o))
+                {
+                    let regular = choose_unchoked(&rates, seeding, regular_slots, None);
+                    rng_state ^= rng_state << 13;
+                    rng_state ^= rng_state >> 7;
+                    rng_state ^= rng_state << 17;
+                    optimistic = pick_optimistic(&rates, &regular, rng_state);
+                    last_optimistic = now;
+                }
+                let target: HashSet<PeerKey> = if now.duration_since(last_choke) >= cfg.choke_interval {
+                    last_choke = now;
+                    choose_unchoked(&rates, seeding, regular_slots, optimistic)
+                } else {
+                    // Between rounds: drop peers that left or lost interest,
+                    // and fill free slots right away so new peers needn't
+                    // wait up to 10 s.
+                    let mut t: HashSet<PeerKey> = unchoked.intersection(&interested).copied().collect();
+                    for k in choose_unchoked(&rates, seeding, cfg.upload_slots, optimistic) {
+                        if t.len() >= cfg.upload_slots {
+                            break;
+                        }
+                        t.insert(k);
+                    }
+                    t
+                };
+                {
+                    let sessions = shared.sessions.lock().expect("sessions lock");
+                    for k in target.difference(&unchoked) {
+                        if let Some(tx) = sessions.get(k) {
+                            let _ = tx.send(Ctrl::Unchoke);
+                        }
+                    }
+                    for k in unchoked.difference(&target) {
+                        if let Some(tx) = sessions.get(k) {
+                            let _ = tx.send(Ctrl::Choke);
+                        }
+                    }
+                }
+                unchoked = target;
                 let _ = progress_tx.send(progress.clone());
                 if now.duration_since(last_save) >= cfg.resume_save_interval {
                     last_save = now;
@@ -411,6 +561,7 @@ pub async fn download(
         Phase::Stopping
     };
     let _ = progress_tx.send(progress.clone());
+    acceptors.abort_all();
     active.abort_all();
     while let Some(joined) = active.join_next().await {
         if let Ok((key, _, exit, _)) = joined {
@@ -452,6 +603,7 @@ pub async fn download(
         resumed_pieces,
         path,
         exits,
+        uploaded: shared.uploaded.load(Ordering::Relaxed),
     })
 }
 
@@ -474,6 +626,7 @@ fn fill_progress(
     p.peers_v4 = shared.connected_v4.load(Ordering::Relaxed);
     p.peers_v6 = shared.connected_v6.load(Ordering::Relaxed);
     p.sessions = sessions;
+    p.uploaded = shared.uploaded.load(Ordering::Relaxed);
     p.known_peers = peers
         .values()
         .filter(|e| !matches!(e.state, PeerState::Dead))
@@ -510,11 +663,17 @@ async fn verifier(
         })
         .await;
         match result {
-            Ok(Ok(true)) => shared
-                .picker
-                .lock()
-                .expect("picker lock")
-                .piece_checked(index, true),
+            Ok(Ok(true)) => {
+                shared
+                    .picker
+                    .lock()
+                    .expect("picker lock")
+                    .piece_checked(index, true);
+                // Tell every peer we have it, so they can download it from us.
+                for tx in shared.sessions.lock().expect("sessions lock").values() {
+                    let _ = tx.send(Ctrl::Have(index));
+                }
+            }
             Ok(Ok(false)) => {
                 hash_failures.fetch_add(1, Ordering::Relaxed);
                 let mut picker = shared.picker.lock().expect("picker lock");

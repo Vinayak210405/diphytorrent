@@ -67,6 +67,35 @@ enum Command {
         /// Ignore saved progress and re-verify every piece on disk
         #[arg(long)]
         recheck: bool,
+        /// Port to accept incoming peer connections on
+        #[arg(long, default_value_t = 6881)]
+        port: u16,
+        /// Keep seeding (uploading) after the download completes, until Ctrl+C
+        #[arg(long)]
+        seed: bool,
+        /// Upload limit in KiB/s (0 = unlimited)
+        #[arg(long, default_value_t = 0)]
+        max_upload: u64,
+        /// Log tracker results and peer statistics
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// Seed a torrent you already have (checks the data, then uploads until Ctrl+C).
+    Seed {
+        /// Path to the .torrent file
+        torrent: PathBuf,
+        /// Folder that contains the downloaded data
+        #[arg(long, short = 'o', default_value = ".")]
+        out_dir: PathBuf,
+        /// Port to accept incoming peer connections on
+        #[arg(long, default_value_t = 6881)]
+        port: u16,
+        /// Upload limit in KiB/s (0 = unlimited)
+        #[arg(long, default_value_t = 0)]
+        max_upload: u64,
+        /// Maximum simultaneous peer connections
+        #[arg(long, default_value_t = 50)]
+        max_peers: usize,
         /// Log tracker results and peer statistics
         #[arg(short, long)]
         verbose: bool,
@@ -125,14 +154,41 @@ fn main() -> Result<()> {
             max_peers,
             numwant,
             recheck,
+            port,
+            seed,
+            max_upload,
             verbose,
         } => {
             let m = load(&torrent)?;
             let opts = download::Options {
                 out_dir,
+                port,
+                seed,
+                max_upload_kib: max_upload,
                 max_peers,
                 numwant,
                 recheck,
+                verbose,
+            };
+            runtime()?.block_on(download::run(&m, &opts))
+        }
+        Command::Seed {
+            torrent,
+            out_dir,
+            port,
+            max_upload,
+            max_peers,
+            verbose,
+        } => {
+            let m = load(&torrent)?;
+            let opts = download::Options {
+                out_dir,
+                port,
+                seed: true,
+                max_upload_kib: max_upload,
+                max_peers,
+                numwant: 50,
+                recheck: false,
                 verbose,
             };
             runtime()?.block_on(download::run(&m, &opts))

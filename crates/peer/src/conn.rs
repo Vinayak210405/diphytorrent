@@ -81,6 +81,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConn<S> {
         })
     }
 
+    /// Answer an *incoming* connection: read the peer's handshake first,
+    /// check it's for our torrent, and only then send ours. (Replying
+    /// before checking would tell strangers which torrents we have.)
+    pub async fn accept_handshake(
+        mut stream: S,
+        ours: &Handshake,
+        num_pieces: u32,
+        timeout: Duration,
+    ) -> Result<Self, PeerError> {
+        let read = async {
+            let mut buf = [0u8; HANDSHAKE_LEN];
+            match stream.read_exact(&mut buf).await {
+                Ok(_) => Ok(buf),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(PeerError::Closed),
+                Err(e) => Err(PeerError::Io(e)),
+            }
+        };
+        let buf = tokio::time::timeout(timeout, read)
+            .await
+            .map_err(|_| PeerError::HandshakeTimeout)??;
+        let remote = Handshake::decode(&buf)?;
+        if remote.info_hash != ours.info_hash {
+            return Err(PeerError::InfoHashMismatch);
+        }
+        if remote.peer_id == ours.peer_id {
+            return Err(PeerError::SelfConnection);
+        }
+        tokio::time::timeout(timeout, async {
+            stream.write_all(&ours.encode()).await?;
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| PeerError::HandshakeTimeout)??;
+        Ok(PeerConn {
+            stream,
+            rbuf: Vec::with_capacity(32 * 1024),
+            max_frame: max_frame_len(num_pieces),
+            remote,
+            received: 0,
+        })
+    }
+
     /// Read the next message. Handles messages split across reads and
     /// several messages arriving in one read.
     pub async fn recv(&mut self) -> Result<Message, PeerError> {

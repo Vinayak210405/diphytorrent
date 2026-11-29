@@ -257,6 +257,7 @@ async fn run_download(
             peer_rx,
             stop_rx,
             prog_tx,
+            vec![],
         ),
     )
     .await
@@ -426,6 +427,7 @@ async fn stops_cleanly_with_no_peers() {
             peer_rx,
             stop_rx,
             prog_tx,
+            vec![],
         ),
     )
     .await
@@ -435,4 +437,332 @@ async fn stops_cleanly_with_no_peers() {
     assert_eq!(s.downloaded, 0);
     assert_eq!(prog_rx.borrow().phase, Phase::Stopping);
     std::fs::remove_dir_all(&out).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Uploading: Diphytorrent engines downloading from each other.
+// ---------------------------------------------------------------------------
+
+use diphy_engine::listen;
+use tokio::task::JoinHandle;
+
+struct Engine {
+    handle: JoinHandle<Summary>,
+    port: Option<u16>,
+    stop: watch::Sender<bool>,
+    progress: watch::Receiver<Progress>,
+    _peers: mpsc::Sender<SocketAddr>,
+}
+
+fn place_full_data(t: &Torrent, out: &Path) {
+    let root = out.join(diphy_engine::storage::sanitize_component(&t.meta.info.name));
+    let mut offset = 0usize;
+    for (path, len) in FILES {
+        let mut p = root.clone();
+        for c in path.split('/') {
+            p.push(diphy_engine::storage::sanitize_component(c));
+        }
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, &t.data[offset..offset + *len as usize]).unwrap();
+        offset += *len as usize;
+    }
+}
+
+fn start_engine(
+    t: &Torrent,
+    out: &Path,
+    id: [u8; 20],
+    seed: bool,
+    listen_on: bool,
+    peers: &[SocketAddr],
+) -> Engine {
+    let (peer_tx, peer_rx) = mpsc::channel(64);
+    for p in peers {
+        peer_tx.try_send(*p).unwrap();
+    }
+    let (stop, stop_rx) = watch::channel(false);
+    let (prog_tx, progress) = watch::channel(Progress::default());
+    let (listeners, port) = if listen_on {
+        let (l, p) = listen::bind(0, 1).unwrap();
+        (l, Some(p))
+    } else {
+        (vec![], None)
+    };
+    let cfg = EngineConfig {
+        seed,
+        choke_interval: Duration::from_millis(500),
+        ..test_cfg()
+    };
+    let meta = t.meta.clone();
+    let out = out.to_path_buf();
+    let handle = tokio::spawn(async move {
+        download(&meta, &out, id, cfg, peer_rx, stop_rx, prog_tx, listeners)
+            .await
+            .expect("engine failed")
+    });
+    Engine {
+        handle,
+        port,
+        stop,
+        progress,
+        _peers: peer_tx,
+    }
+}
+
+async fn wait_complete(e: &mut Engine, secs: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        {
+            let p = e.progress.borrow();
+            if p.total_pieces > 0 && p.have_pieces == p.total_pieces {
+                return;
+            }
+        }
+        tokio::select! {
+            r = e.progress.changed() => if r.is_err() { return },
+            _ = tokio::time::sleep_until(deadline) => panic!("not complete in time: {:?}", *e.progress.borrow()),
+        }
+    }
+}
+
+async fn stop(e: Engine) -> Summary {
+    let _ = e.stop.send(true);
+    tokio::time::timeout(Duration::from_secs(20), e.handle)
+        .await
+        .expect("engine didn't stop")
+        .unwrap()
+}
+
+fn local(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leech_downloads_from_our_seed_over_incoming_connection() {
+    let t = make_torrent("seed incoming");
+    let total = t.meta.info.total_length();
+    let (dir_a, dir_b) = (temp_dir("seedA"), temp_dir("leechB"));
+    place_full_data(&t, &dir_a);
+    let mut a = start_engine(&t, &dir_a, *b"-DP0010-AAAAAAAAAAAA", true, true, &[]);
+    // B dials A: A serves over an *incoming* connection.
+    let mut b = start_engine(
+        &t,
+        &dir_b,
+        *b"-DP0010-BBBBBBBBBBBB",
+        false,
+        false,
+        &[local(a.port.unwrap())],
+    );
+    wait_complete(&mut b, 30).await;
+    let sb = stop(b).await;
+    assert!(sb.complete);
+    assert_files_match(&t, &sb.path);
+    wait_complete(&mut a, 1).await;
+    let sa = stop(a).await;
+    assert!(
+        sa.uploaded >= total,
+        "seed uploaded only {} of {total}",
+        sa.uploaded
+    );
+    std::fs::remove_dir_all(&dir_a).unwrap();
+    std::fs::remove_dir_all(&dir_b).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn our_seed_uploads_over_outgoing_connection() {
+    let t = make_torrent("seed outgoing");
+    let (dir_a, dir_b) = (temp_dir("seedA2"), temp_dir("leechB2"));
+    place_full_data(&t, &dir_a);
+    // B only listens; A learns B's address and dials it.
+    let mut b = start_engine(&t, &dir_b, *b"-DP0010-BBBBBBBBBBB2", false, true, &[]);
+    let a = start_engine(
+        &t,
+        &dir_a,
+        *b"-DP0010-AAAAAAAAAAA2",
+        true,
+        false,
+        &[local(b.port.unwrap())],
+    );
+    wait_complete(&mut b, 30).await;
+    let sb = stop(b).await;
+    assert!(sb.complete);
+    assert_files_match(&t, &sb.path);
+    assert!(stop(a).await.uploaded > 0);
+    std::fs::remove_dir_all(&dir_a).unwrap();
+    std::fs::remove_dir_all(&dir_b).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pieces_relay_through_a_downloading_peer() {
+    // A (seed) -> B (downloading, seeds afterwards) -> C. C never talks to A,
+    // so everything C gets, B must have re-uploaded as it arrived.
+    let t = make_torrent("relay");
+    let (dir_a, dir_b, dir_c) = (temp_dir("relayA"), temp_dir("relayB"), temp_dir("relayC"));
+    place_full_data(&t, &dir_a);
+    let a = start_engine(&t, &dir_a, *b"-DP0010-AAAAAAAAAAA3", true, true, &[]);
+    let mut b = start_engine(
+        &t,
+        &dir_b,
+        *b"-DP0010-BBBBBBBBBBB3",
+        true,
+        true,
+        &[local(a.port.unwrap())],
+    );
+    let mut c = start_engine(
+        &t,
+        &dir_c,
+        *b"-DP0010-CCCCCCCCCCC3",
+        false,
+        false,
+        &[local(b.port.unwrap())],
+    );
+    wait_complete(&mut c, 40).await;
+    let sc = stop(c).await;
+    assert!(sc.complete);
+    assert_files_match(&t, &sc.path);
+    wait_complete(&mut b, 10).await;
+    let sb = stop(b).await;
+    assert!(
+        sb.uploaded >= t.meta.info.total_length(),
+        "B relayed only {}",
+        sb.uploaded
+    );
+    let _ = stop(a).await;
+    for d in [dir_a, dir_b, dir_c] {
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+/// A raw client talking to our seed, to check it serves correctly and
+/// disconnects abusive requests.
+async fn raw_leecher(t: &Torrent, port: u16) -> (TcpStream, Vec<u8>) {
+    let mut s = TcpStream::connect(local(port)).await.unwrap();
+    let ih: [u8; 20] = t.meta.info_hash.as_bytes().try_into().unwrap();
+    // A unique peer id per connection: the seed rejects duplicates.
+    let mut id = *b"-XX0001-rawleecher00";
+    getrandom::fill(&mut id[8..]).unwrap();
+    s.write_all(&Handshake::new(ih, id).encode()).await.unwrap();
+    let mut hs = [0u8; 68];
+    s.read_exact(&mut hs).await.unwrap();
+    assert_eq!(&hs[28..48], &ih);
+    (s, Vec::new())
+}
+
+async fn next_msg(s: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Message> {
+    let mut tmp = [0u8; 32 * 1024];
+    loop {
+        if let Ok(Some((m, used))) = decode_frame(buf, 1 << 20) {
+            buf.drain(..used);
+            return Some(m);
+        }
+        match tokio::time::timeout(Duration::from_secs(5), s.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
+            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seed_serves_valid_requests_and_drops_abusive_ones() {
+    let t = make_torrent("serve");
+    let dir = temp_dir("serve");
+    place_full_data(&t, &dir);
+    let mut a = start_engine(&t, &dir, *b"-DP0010-AAAAAAAAAAA4", true, true, &[]);
+    wait_complete(&mut a, 10).await;
+    let port = a.port.unwrap();
+    let n = t.meta.info.num_pieces() as u32;
+
+    // Valid exchange: bitfield first, unchoke after interest, correct data.
+    let (mut s, mut buf) = raw_leecher(&t, port).await;
+    match next_msg(&mut s, &mut buf).await {
+        Some(Message::Bitfield(b)) => assert_eq!(Bitfield::from_bytes(&b, n).unwrap().count(), n),
+        other => panic!("expected bitfield first, got {other:?}"),
+    }
+    // A request while choked is ignored, not answered.
+    s.write_all(
+        &Message::Request {
+            index: 0,
+            begin: 0,
+            length: 16384,
+        }
+        .encode(),
+    )
+    .await
+    .unwrap();
+    s.write_all(&Message::Interested.encode()).await.unwrap();
+    loop {
+        match next_msg(&mut s, &mut buf).await {
+            Some(Message::Unchoke) => break,
+            Some(Message::Piece { .. }) => panic!("served a request sent while choked"),
+            Some(_) => {}
+            None => panic!("no unchoke"),
+        }
+    }
+    let begin = 16384u32;
+    s.write_all(
+        &Message::Request {
+            index: 3,
+            begin,
+            length: 16384,
+        }
+        .encode(),
+    )
+    .await
+    .unwrap();
+    loop {
+        match next_msg(&mut s, &mut buf).await {
+            Some(Message::Piece {
+                index,
+                begin: b,
+                data,
+            }) => {
+                assert_eq!((index, b), (3, begin));
+                let off = (3 * PIECE + begin as u64) as usize;
+                assert!(data == t.data[off..off + 16384], "served wrong bytes");
+                break;
+            }
+            Some(_) => {}
+            None => panic!("request not served"),
+        }
+    }
+
+    // Abusive requests close the connection.
+    for bad in [
+        Message::Request {
+            index: n + 5,
+            begin: 0,
+            length: 16384,
+        },
+        Message::Request {
+            index: 0,
+            begin: 0,
+            length: 1 << 20,
+        },
+        Message::Request {
+            index: n - 1,
+            begin: 0,
+            length: 16384 * 4,
+        },
+    ] {
+        let (mut s, mut buf) = raw_leecher(&t, port).await;
+        s.write_all(&Message::Interested.encode()).await.unwrap();
+        loop {
+            match next_msg(&mut s, &mut buf).await {
+                Some(Message::Unchoke) => break,
+                Some(_) => {}
+                None => panic!("no unchoke"),
+            }
+        }
+        s.write_all(&bad.encode()).await.unwrap();
+        loop {
+            match next_msg(&mut s, &mut buf).await {
+                None => break, // disconnected: good
+                Some(Message::Piece { .. }) => panic!("served abusive request {bad:?}"),
+                Some(_) => {}
+            }
+        }
+    }
+    let sa = stop(a).await;
+    assert!(sa.uploaded >= 16384);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

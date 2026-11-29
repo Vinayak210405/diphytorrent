@@ -250,6 +250,7 @@ dependencies = [
  "diphy-peer",
  "getrandom 0.3.4",
  "sha1",
+ "socket2",
  "thiserror",
  "tokio",
 ]

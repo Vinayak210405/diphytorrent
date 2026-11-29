@@ -246,6 +246,38 @@ impl Storage {
         Ok(buf)
     }
 
+    /// Read `len` bytes starting at `begin` inside piece `index` (one block,
+    /// for uploading). The range must lie inside the piece.
+    pub fn read_block(&self, index: u32, begin: u32, len: u32) -> io::Result<Vec<u8>> {
+        let size = self.piece_size(index);
+        if begin as u64 + len as u64 > size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "block outside piece",
+            ));
+        }
+        let start = index as u64 * self.piece_length + begin as u64;
+        let end = start + len as u64;
+        let mut buf = vec![0u8; len as usize];
+        let first = self.files.partition_point(|f| f.offset + f.length <= start);
+        for (i, f) in self.files.iter().enumerate().skip(first) {
+            if f.offset >= end {
+                break;
+            }
+            let lo = start.max(f.offset);
+            let hi = end.min(f.offset + f.length);
+            if lo >= hi {
+                continue;
+            }
+            let at = (lo - start) as usize;
+            self.with_file(i, |fh| {
+                fh.seek(SeekFrom::Start(lo - f.offset))?;
+                fh.read_exact(&mut buf[at..at + (hi - lo) as usize])
+            })?;
+        }
+        Ok(buf)
+    }
+
     /// Push written data to disk. Called before saving resume data, so the
     /// resume file never claims pieces that only exist in OS buffers.
     pub fn flush(&self) -> io::Result<()> {
@@ -372,6 +404,12 @@ mod tests {
         assert_eq!(fs::read(dir.join("f2")).unwrap(), b"");
         assert_eq!(fs::read(dir.join("f3")).unwrap(), &all[400..]);
         assert!(s.write_piece(0, &[1, 2, 3]).is_err());
+        // Blocks, including one crossing three files (bytes 290..410).
+        assert_eq!(s.read_block(1, 34, 120).unwrap(), &all[290..410]);
+        assert_eq!(s.read_block(3, 100, 32).unwrap(), &all[868..900]);
+        assert!(s.read_block(3, 100, 33).is_err());
+        // Windows can't delete files that are still open.
+        s.close().unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
