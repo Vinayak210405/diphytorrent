@@ -18,6 +18,7 @@ diphy-peer.workspace = true
 diphy-engine.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
+terminal_size = "0.4"
 clap.workspace = true
 
 [lints]

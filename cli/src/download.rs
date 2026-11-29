@@ -442,7 +442,7 @@ async fn print_progress(mut rx: watch::Receiver<Progress>, verbose: bool) {
                     "-".into()
                 };
                 format!(
-                    "[{pct:5.1}%] {} / {} | down {}/s up {}/s | peers {} (v4 {}, v6 {}) | ETA {eta}{}",
+                    "[{pct:5.1}%] {} / {} | down {}/s up {}/s | peers {} (v4 {} v6 {}) | ETA {eta}{}",
                     human_bytes(p.bytes_have),
                     human_bytes(p.total_bytes),
                     human_bytes(p.rate as u64),
@@ -454,7 +454,7 @@ async fn print_progress(mut rx: watch::Receiver<Progress>, verbose: bool) {
                 )
             }
             Phase::Seeding => format!(
-                "[Seeding] uploaded {} (ratio {:.2}) | up {}/s | peers {} (v4 {}, v6 {})",
+                "[Seeding] up {} (ratio {:.2}) | {}/s | peers {} (v4 {} v6 {})",
                 human_bytes(p.uploaded),
                 p.uploaded as f64 / p.total_bytes.max(1) as f64,
                 human_bytes(p.upload_rate as u64),
@@ -472,8 +472,12 @@ async fn print_progress(mut rx: watch::Receiver<Progress>, verbose: bool) {
             );
         }
         if interactive {
-            // Overwrite the same line; pad to erase a longer previous line.
-            let _ = write!(err, "\r{line:<110}");
+            // Overwrite the same line. Keep it narrower than the window: a
+            // line that wraps leaves `\r` on the second row, so updates pile
+            // up instead of replacing each other (seen in PowerShell).
+            let width = terminal_width().saturating_sub(1).max(20);
+            let shown: String = line.chars().take(width).collect();
+            let _ = write!(err, "\r{shown:<width$}");
             let _ = err.flush();
         } else if last_line.elapsed() >= Duration::from_secs(5) {
             // Logs and pipes: a line every few seconds instead of \r updates.
@@ -481,6 +485,13 @@ async fn print_progress(mut rx: watch::Receiver<Progress>, verbose: bool) {
             last_line = Instant::now();
         }
     }
+}
+
+/// Columns in the terminal (80 if unknown, e.g. when redirected).
+fn terminal_width() -> usize {
+    terminal_size::terminal_size()
+        .map(|(w, _)| w.0 as usize)
+        .unwrap_or(80)
 }
 
 pub fn fmt_duration(d: Duration) -> String {
