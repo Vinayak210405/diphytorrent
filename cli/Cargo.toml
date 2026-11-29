@@ -15,6 +15,7 @@ path = "src/main.rs"
 diphy-core.workspace = true
 diphy-tracker.workspace = true
 diphy-peer.workspace = true
+diphy-engine.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 clap.workspace = true
