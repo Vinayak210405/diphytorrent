@@ -4,8 +4,9 @@
 //! Uploading: when the choker unchokes the peer, serve its requests for
 //! pieces we have, reading blocks from disk.
 
+use diphy_peer::ext::{ExtHandshake, HANDSHAKE_ID, MAX_PEX_ADDED, OUR_UT_PEX_ID, Pex};
 use diphy_peer::{BLOCK_SIZE, Bitfield, Handshake, Message, PeerConn, PeerError, connect_tcp};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -24,6 +25,9 @@ use crate::swarm::{Shared, VerifyMsg};
 const MAX_UPLOAD_BLOCK: u32 = 32 * 1024;
 /// Most requests we queue per peer before calling it abuse.
 const MAX_QUEUED_REQUESTS: usize = 512;
+/// First PEX message this soon after connecting (then every interval),
+/// so short downloads still benefit.
+const FIRST_PEX_DELAY: Duration = Duration::from_secs(5);
 /// Blocks served per loop pass, so uploads can't starve receiving.
 const SERVE_BATCH: usize = 4;
 
@@ -39,6 +43,25 @@ pub enum Ctrl {
     /// The choker decided: stop / start uploading to this peer.
     Choke,
     Unchoke,
+    /// A better connection to the same peer replaced this one.
+    Close,
+}
+
+/// Two connections to the same peer: should the new one replace the old?
+///
+/// Keep the connection opened by whichever side has the smaller peer id.
+/// Both sides evaluate this with the ids swapped and the directions
+/// flipped, so they always keep the same TCP connection, whichever order
+/// the two connections finished their handshakes in on each side.
+pub fn new_connection_wins(
+    our_id: &[u8; 20],
+    their_id: &[u8; 20],
+    new_outgoing: bool,
+    old_outgoing: bool,
+) -> bool {
+    let our_dial_wins = our_id < their_id;
+    let wins = |outgoing: bool| outgoing == our_dial_wins;
+    wins(new_outgoing) && !wins(old_outgoing)
 }
 
 /// How the connection started.
@@ -98,7 +121,6 @@ impl Exit {
         matches!(
             self,
             Exit::Banned
-                | Exit::Duplicate
                 | Exit::BothSeeds
                 | Exit::Error(PeerError::InfoHashMismatch)
                 | Exit::Error(PeerError::SelfConnection)
@@ -125,7 +147,9 @@ pub(crate) async fn run(
     let mut stats = SessionStats::default();
     let cfg = &shared.cfg;
     let addr = origin.addr();
-    let ours = Handshake::new(shared.info_hash, shared.our_id);
+    let outgoing = matches!(origin, Origin::Outgoing(_));
+    // Advertise the extension protocol (BEP 10) for PEX.
+    let ours = Handshake::new(shared.info_hash, shared.our_id).with_extensions();
     let n = shared.num_pieces;
     let conn = match origin {
         Origin::Outgoing(addr) => {
@@ -147,16 +171,33 @@ pub(crate) async fn run(
     stats.handshake_ok = true;
     stats.client = conn.remote.client_tag();
 
-    // One connection per peer: an incoming and an outgoing connection to the
-    // same client would double-count it and waste a slot.
+    // One connection per peer. When two peers dial each other at the same
+    // time (common with PEX), each side ends up with two connections and
+    // must close one. Both sides must close the *same* one, or both
+    // connections die: keep the connection opened by the side with the
+    // smaller peer id, a rule both sides evaluate identically.
     let remote_id = conn.remote.peer_id;
-    if !shared
-        .peer_ids
-        .lock()
-        .expect("peer ids lock")
-        .insert(remote_id)
-    {
-        return (Exit::Duplicate, stats);
+    let replace = {
+        let mut ids = shared.peer_ids.lock().expect("peer ids lock");
+        match ids.get(&remote_id).copied() {
+            None => {
+                ids.insert(remote_id, (key, outgoing));
+                None
+            }
+            Some((old_key, old_outgoing)) => {
+                if new_connection_wins(&shared.our_id, &remote_id, outgoing, old_outgoing) {
+                    ids.insert(remote_id, (key, outgoing));
+                    Some(old_key)
+                } else {
+                    return (Exit::Duplicate, stats);
+                }
+            }
+        }
+    };
+    if let Some(old_key) = replace {
+        if let Some(tx) = shared.sessions.lock().expect("sessions lock").get(&old_key) {
+            let _ = tx.send(Ctrl::Close);
+        }
     }
 
     let ipv6 = addr.is_ipv6()
@@ -167,19 +208,38 @@ pub(crate) async fn run(
         &shared.connected_v4
     };
     counter.fetch_add(1, Ordering::Relaxed);
+    // Where other peers can reach this one: the address we dialled. For
+    // incoming peers we learn their listening port from the extension
+    // handshake.
+    if outgoing {
+        shared
+            .listen_addrs
+            .lock()
+            .expect("listen addrs lock")
+            .insert(key, addr);
+    }
     let mut s = Session::new(key, shared.clone(), conn, ctrl);
+    s.addr = addr;
+    s.outgoing = outgoing;
     let exit = s.run().await;
     counter.fetch_sub(1, Ordering::Relaxed);
     stats.bytes = s.bytes;
     stats.uploaded = s.uploaded;
 
-    // Give everything back, whatever the reason we stopped.
-    shared
-        .peer_ids
-        .lock()
-        .expect("peer ids lock")
-        .remove(&remote_id);
+    // Give everything back, whatever the reason we stopped. (Only drop the
+    // peer-id entry if it's still ours: a newer connection may own it.)
+    {
+        let mut ids = shared.peer_ids.lock().expect("peer ids lock");
+        if ids.get(&remote_id).is_some_and(|(k, _)| *k == key) {
+            ids.remove(&remote_id);
+        }
+    }
     shared.rates.lock().expect("rates lock").remove(&key);
+    shared
+        .listen_addrs
+        .lock()
+        .expect("listen addrs lock")
+        .remove(&key);
     {
         let mut p = shared.picker.lock().expect("picker lock");
         p.peer_disconnected(key);
@@ -219,6 +279,17 @@ struct Session<S> {
     /// Start of the current wait for data: when requests went out with none
     /// outstanding, or when the last block arrived.
     waiting_since: Instant,
+    // PEX.
+    addr: SocketAddr,
+    outgoing: bool,
+    /// The id the peer wants `ut_pex` on; `None` = it doesn't do PEX.
+    peer_ut_pex: Option<u8>,
+    /// Peers we've told this peer about (to send only changes).
+    pex_sent: HashSet<SocketAddr>,
+    /// When to send the next PEX message: soon after connecting, then
+    /// every `pex_interval`.
+    next_pex: Instant,
+    last_pex_received: Option<Instant>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
@@ -231,6 +302,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let now = Instant::now();
         let n = shared.num_pieces;
         let pipeline = shared.cfg.initial_pipeline;
+        let first_pex = shared.cfg.pex_interval.min(FIRST_PEX_DELAY);
         Session {
             key,
             shared,
@@ -256,6 +328,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             useful_since: now,
             choked_since: now,
             waiting_since: now,
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            outgoing: true,
+            peer_ut_pex: None,
+            pex_sent: HashSet::new(),
+            next_pex: now + first_pex,
+            last_pex_received: None,
         }
     }
 
@@ -267,6 +345,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         };
         if let Some(bytes) = have {
             if let Err(e) = self.send(&Message::Bitfield(bytes)).await {
+                return e;
+            }
+        }
+        if self.conn.remote.supports_extensions() {
+            let payload = ExtHandshake::ours(self.shared.listen_port, self.shared.pex_enabled);
+            if let Err(e) = self
+                .send(&Message::Extended {
+                    id: HANDSHAKE_ID,
+                    payload,
+                })
+                .await
+            {
                 return e;
             }
         }
@@ -313,6 +403,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     async fn on_ctrl(&mut self, c: Ctrl) -> Result<(), Exit> {
         match c {
             Ctrl::Ban => Err(Exit::Banned),
+            Ctrl::Close => Err(Exit::Duplicate),
             Ctrl::Cancel(req) => {
                 if let Some(pos) = self.outstanding.iter().position(|(r, _)| *r == req) {
                     self.outstanding.swap_remove(pos);
@@ -433,8 +524,105 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 self.queue.retain(|r| *r != req);
             }
             Message::KeepAlive | Message::Port(_) | Message::Unknown { .. } => {}
+            Message::Extended { id, payload } => self.on_extended(id, &payload)?,
         }
         Ok(())
+    }
+
+    fn on_extended(&mut self, id: u8, payload: &[u8]) -> Result<(), Exit> {
+        match id {
+            HANDSHAKE_ID => {
+                // A malformed extension handshake just means "no extensions".
+                let Ok(h) = ExtHandshake::decode(payload) else {
+                    return Ok(());
+                };
+                if self.shared.pex_enabled {
+                    self.peer_ut_pex = h.ut_pex;
+                }
+                if !self.outgoing {
+                    if let Some(port) = h.listen_port {
+                        let listen = SocketAddr::new(self.addr.ip(), port);
+                        self.shared
+                            .listen_addrs
+                            .lock()
+                            .expect("listen addrs lock")
+                            .insert(self.key, listen);
+                    }
+                }
+            }
+            OUR_UT_PEX_ID if self.shared.pex_enabled => {
+                // BEP 11 asks for at most one message a minute; ignore floods.
+                let now = Instant::now();
+                if self
+                    .last_pex_received
+                    .is_some_and(|t| now.duration_since(t) < self.shared.cfg.pex_interval / 3)
+                {
+                    return Ok(());
+                }
+                self.last_pex_received = Some(now);
+                let Ok(pex) = Pex::decode(payload, MAX_PEX_ADDED) else {
+                    return Ok(());
+                };
+                for a in pex.added {
+                    if a != self.addr {
+                        let _ = self.shared.pex_tx.send(a);
+                        self.shared.pex_learned.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            _ => {} // extensions we don't speak (ut_metadata, ...)
+        }
+        Ok(())
+    }
+
+    /// Tell the peer which peers we've connected to or lost since last time.
+    async fn send_pex(&mut self) -> Result<(), Exit> {
+        let Some(their_id) = self.peer_ut_pex else {
+            return Ok(());
+        };
+        let me = self
+            .shared
+            .listen_addrs
+            .lock()
+            .expect("listen addrs lock")
+            .get(&self.key)
+            .copied();
+        let current: HashSet<SocketAddr> = self
+            .shared
+            .listen_addrs
+            .lock()
+            .expect("listen addrs lock")
+            .values()
+            .copied()
+            .filter(|a| Some(*a) != me)
+            .collect();
+        let added: Vec<SocketAddr> = current
+            .difference(&self.pex_sent)
+            .copied()
+            .take(MAX_PEX_ADDED)
+            .collect();
+        let dropped: Vec<SocketAddr> = self
+            .pex_sent
+            .difference(&current)
+            .copied()
+            .take(MAX_PEX_ADDED)
+            .collect();
+        self.next_pex = Instant::now() + self.shared.cfg.pex_interval;
+        if added.is_empty() && dropped.is_empty() {
+            return Ok(());
+        }
+        for a in &added {
+            self.pex_sent.insert(*a);
+        }
+        for d in &dropped {
+            self.pex_sent.remove(d);
+        }
+        let payload = Pex { added, dropped }.encode();
+        self.send(&Message::Extended {
+            id: their_id,
+            payload,
+        })
+        .await
     }
 
     fn on_request(&mut self, index: u32, begin: u32, length: u32) -> Result<(), Exit> {
@@ -645,6 +833,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         } else if now.duration_since(self.useful_since) > cfg.not_useful_timeout {
             return Err(Exit::NotUseful);
         }
+        if self.peer_ut_pex.is_some() && now >= self.next_pex {
+            self.send_pex().await?;
+        }
         if now.duration_since(self.last_sent) > cfg.keepalive_interval {
             self.send(&Message::KeepAlive).await?;
         }
@@ -680,5 +871,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         self.outstanding.extend(reqs.into_iter().map(|r| (r, now)));
         self.last_sent = now;
         self.conn.send_all(&msgs).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::new_connection_wins;
+
+    /// Which connection survives on one side, given the order in which its
+    /// two connections to the peer completed their handshakes.
+    /// Connections: 0 = opened by X, 1 = opened by Y.
+    fn survivor(me_is_x: bool, my_id: &[u8; 20], their_id: &[u8; 20], first: usize) -> usize {
+        let second = 1 - first;
+        // From this side's view, "outgoing" = opened by me.
+        let outgoing = |conn: usize| (conn == 0) == me_is_x;
+        if new_connection_wins(my_id, their_id, outgoing(second), outgoing(first)) {
+            second
+        } else {
+            first
+        }
+    }
+
+    #[test]
+    fn both_sides_always_keep_the_same_connection() {
+        let small = *b"-DP0010-AAAAAAAAAAAA";
+        let big = *b"-DP0010-ZZZZZZZZZZZZ";
+        for (x_id, y_id) in [(small, big), (big, small)] {
+            for x_first in [0, 1] {
+                for y_first in [0, 1] {
+                    let at_x = survivor(true, &x_id, &y_id, x_first);
+                    let at_y = survivor(false, &y_id, &x_id, y_first);
+                    assert_eq!(
+                        at_x, at_y,
+                        "X kept {at_x}, Y kept {at_y} (x_first {x_first}, y_first {y_first})"
+                    );
+                    // The kept one is the connection opened by the smaller id.
+                    let opened_by_smaller = if x_id < y_id { 0 } else { 1 };
+                    assert_eq!(at_x, opened_by_smaller);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_direction_duplicates_keep_the_first() {
+        // e.g. we dialled the same peer over IPv4 and IPv6.
+        let a = *b"-DP0010-AAAAAAAAAAAA";
+        let b = *b"-DP0010-ZZZZZZZZZZZZ";
+        assert!(!new_connection_wins(&a, &b, true, true));
+        assert!(!new_connection_wins(&a, &b, false, false));
     }
 }

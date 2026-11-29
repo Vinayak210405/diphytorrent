@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+bencode.workspace = true
 sha1.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

@@ -260,6 +260,7 @@ dependencies = [
 name = "diphy-peer"
 version = "0.1.0"
 dependencies = [
+ "diphy-bencode",
  "sha1",
  "thiserror",
  "tokio",
