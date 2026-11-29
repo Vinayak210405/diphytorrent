@@ -7,9 +7,11 @@
 //!   endgame).
 //! - [`session`]: one long-lived connection per peer.
 //! - [`swarm`]: runs everything: connections, verification, resume saves.
+//! - [`metadata`]: fetching a magnet link's metadata from peers (BEP 9).
 
 pub mod choker;
 pub mod listen;
+pub mod metadata;
 pub mod picker;
 pub mod ratelimit;
 pub mod resume;
@@ -17,7 +19,8 @@ pub mod session;
 pub mod storage;
 pub mod swarm;
 
-pub use swarm::{EngineConfig, EngineError, Phase, Progress, Summary, download};
+pub use metadata::{FetchedMetadata, MetadataConfig, MetadataProgress, fetch_metadata};
+pub use swarm::{DhtLink, EngineConfig, EngineError, Phase, Progress, Summary, download};
 
 #[cfg(test)]
 pub(crate) mod testutil {

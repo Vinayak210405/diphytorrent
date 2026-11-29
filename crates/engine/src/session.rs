@@ -4,8 +4,13 @@
 //! Uploading: when the choker unchokes the peer, serve its requests for
 //! pieces we have, reading blocks from disk.
 
-use diphy_peer::ext::{ExtHandshake, HANDSHAKE_ID, MAX_PEX_ADDED, OUR_UT_PEX_ID, Pex};
-use diphy_peer::{BLOCK_SIZE, Bitfield, Handshake, Message, PeerConn, PeerError, connect_tcp};
+use diphy_peer::ext::{
+    ExtHandshake, HANDSHAKE_ID, MAX_PEX_ADDED, OUR_UT_METADATA_ID, OUR_UT_PEX_ID, Pex,
+};
+use diphy_peer::metadata::{MetadataMsg, num_pieces, piece_range};
+use diphy_peer::{
+    BLOCK_SIZE, Bitfield, Handshake, Message, OurExtensions, PeerConn, PeerError, connect_tcp,
+};
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -148,8 +153,12 @@ pub(crate) async fn run(
     let cfg = &shared.cfg;
     let addr = origin.addr();
     let outgoing = matches!(origin, Origin::Outgoing(_));
-    // Advertise the extension protocol (BEP 10) for PEX.
-    let ours = Handshake::new(shared.info_hash, shared.our_id).with_extensions();
+    // Advertise the extension protocol (BEP 10) for PEX and metadata, and
+    // our DHT node (BEP 5).
+    let mut ours = Handshake::new(shared.info_hash, shared.our_id).with_extensions();
+    if shared.dht.is_some() {
+        ours = ours.with_dht();
+    }
     let n = shared.num_pieces;
     let conn = match origin {
         Origin::Outgoing(addr) => {
@@ -290,6 +299,10 @@ struct Session<S> {
     /// every `pex_interval`.
     next_pex: Instant,
     last_pex_received: Option<Instant>,
+    // Metadata (BEP 9).
+    /// The id the peer wants `ut_metadata` on.
+    peer_ut_metadata: Option<u8>,
+    metadata_requests: u32,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
@@ -334,6 +347,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             pex_sent: HashSet::new(),
             next_pex: now + first_pex,
             last_pex_received: None,
+            peer_ut_metadata: None,
+            metadata_requests: 0,
         }
     }
 
@@ -349,7 +364,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             }
         }
         if self.conn.remote.supports_extensions() {
-            let payload = ExtHandshake::ours(self.shared.listen_port, self.shared.pex_enabled);
+            let metadata = self.shared.metadata.as_ref();
+            let payload = ExtHandshake::ours(&OurExtensions {
+                listen_port: self.shared.listen_port,
+                pex: self.shared.pex_enabled,
+                ut_metadata: metadata.is_some(),
+                metadata_size: metadata.map(|m| m.len() as u64),
+            });
             if let Err(e) = self
                 .send(&Message::Extended {
                     id: HANDSHAKE_ID,
@@ -357,6 +378,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 })
                 .await
             {
+                return e;
+            }
+        }
+        if let (Some(dht), true) = (&self.shared.dht, self.conn.remote.supports_dht()) {
+            let port = dht.port;
+            if let Err(e) = self.send(&Message::Port(port)).await {
                 return e;
             }
         }
@@ -523,13 +550,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 };
                 self.queue.retain(|r| *r != req);
             }
-            Message::KeepAlive | Message::Port(_) | Message::Unknown { .. } => {}
-            Message::Extended { id, payload } => self.on_extended(id, &payload)?,
+            Message::Port(port) => {
+                // The peer runs a DHT node there: a contact for ours.
+                if let (Some(dht), true) = (&self.shared.dht, port != 0) {
+                    let _ = dht.nodes.send(SocketAddr::new(self.addr.ip(), port));
+                }
+            }
+            Message::KeepAlive | Message::Unknown { .. } => {}
+            Message::Extended { id, payload } => self.on_extended(id, &payload).await?,
         }
         Ok(())
     }
 
-    fn on_extended(&mut self, id: u8, payload: &[u8]) -> Result<(), Exit> {
+    async fn on_extended(&mut self, id: u8, payload: &[u8]) -> Result<(), Exit> {
         match id {
             HANDSHAKE_ID => {
                 // A malformed extension handshake just means "no extensions".
@@ -538,6 +571,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 };
                 if self.shared.pex_enabled {
                     self.peer_ut_pex = h.ut_pex;
+                }
+                if self.shared.metadata.is_some() {
+                    self.peer_ut_metadata = h.ut_metadata;
                 }
                 if !self.outgoing {
                     if let Some(port) = h.listen_port {
@@ -570,9 +606,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     }
                 }
             }
-            _ => {} // extensions we don't speak (ut_metadata, ...)
+            OUR_UT_METADATA_ID => self.on_metadata_msg(payload).await?,
+            _ => {} // extensions we don't speak
         }
         Ok(())
+    }
+
+    /// A peer fetching the metadata for a magnet link asks us for a piece.
+    async fn on_metadata_msg(&mut self, payload: &[u8]) -> Result<(), Exit> {
+        let (Some(info), Some(their_id)) = (self.shared.metadata.clone(), self.peer_ut_metadata)
+        else {
+            return Ok(()); // we don't serve metadata, or it can't receive it
+        };
+        let Ok(MetadataMsg::Request { piece }) = MetadataMsg::decode(payload) else {
+            return Ok(()); // data/reject for us, or junk: nothing to do
+        };
+        let size = info.len() as u64;
+        // Each piece once or twice is normal; endless requests aren't.
+        self.metadata_requests += 1;
+        let reply = match piece_range(size, piece) {
+            Some(range) if self.metadata_requests <= 2 * num_pieces(size) + 8 => {
+                MetadataMsg::Data {
+                    piece,
+                    total_size: size,
+                    data: info[range].to_vec(),
+                }
+            }
+            _ => MetadataMsg::Reject { piece },
+        };
+        self.send(&Message::Extended {
+            id: their_id,
+            payload: reply.encode(),
+        })
+        .await
     }
 
     /// Tell the peer which peers we've connected to or lost since last time.
