@@ -60,6 +60,8 @@ impl Default for DownloadConfig {
 #[derive(Debug, Clone, Default)]
 pub struct DownloadStats {
     pub peer_pieces: u32,
+    /// Bitfield messages received (more than 1 means the client splits it).
+    pub bitfields: u32,
     pub chokes: u32,
     pub unsolicited_blocks: u32,
     pub requests_sent: u32,
@@ -99,8 +101,6 @@ pub async fn download_piece<S: AsyncRead + AsyncWrite + Unpin>(
     let mut peer_choking = true;
     let mut am_interested = false;
     let mut stats = DownloadStats::default();
-    let mut bitfield_received = false;
-    let mut first_seen: Option<&'static str> = None;
 
     let mut last_progress = Instant::now();
     let mut last_sent = Instant::now();
@@ -133,7 +133,6 @@ pub async fn download_piece<S: AsyncRead + AsyncWrite + Unpin>(
             }
         };
 
-        first_seen.get_or_insert(msg_name(&msg));
         match msg {
             Message::KeepAlive => {}
             Message::Choke => {
@@ -167,25 +166,16 @@ pub async fn download_piece<S: AsyncRead + AsyncWrite + Unpin>(
                     last_progress = Instant::now();
                 }
             }
-            // BEP 3 says the bitfield comes first, but real clients sometimes
-            // send a keep-alive or `have` before it (seen in the wild). Accept
-            // one bitfield at any point, merge earlier `have`s into it, and
-            // reject only a second bitfield.
+            // BEP 3 says one bitfield, sent first. Real clients break both
+            // rules: some send a keep-alive or `have` first, and some send
+            // their bitfield in two messages (seen with Ubuntu peers). Treat
+            // every bitfield as "these pieces too" and merge it. A peer can't
+            // remove pieces this way, and every piece is SHA-1 checked, so
+            // lying gains it nothing.
             Message::Bitfield(bytes) => {
-                if bitfield_received {
-                    return Err(PeerError::Protocol(format!(
-                        "second bitfield (first message was {})",
-                        first_seen.unwrap_or("?")
-                    )));
-                }
-                bitfield_received = true;
-                let mut incoming = Bitfield::from_bytes(&bytes, job.num_pieces)?;
-                for i in 0..job.num_pieces {
-                    if peer_has.has(i) {
-                        incoming.set(i);
-                    }
-                }
-                peer_has = incoming;
+                let incoming = Bitfield::from_bytes(&bytes, job.num_pieces)?;
+                stats.bitfields += 1;
+                peer_has.union_with(&incoming);
                 stats.peer_pieces = peer_has.count();
                 if peer_has.has(job.index) {
                     last_progress = Instant::now();
@@ -262,22 +252,5 @@ pub async fn download_piece<S: AsyncRead + AsyncWrite + Unpin>(
                 last_sent = Instant::now();
             }
         }
-    }
-}
-
-fn msg_name(m: &Message) -> &'static str {
-    match m {
-        Message::KeepAlive => "keep-alive",
-        Message::Choke => "choke",
-        Message::Unchoke => "unchoke",
-        Message::Interested => "interested",
-        Message::NotInterested => "not interested",
-        Message::Have(_) => "have",
-        Message::Bitfield(_) => "bitfield",
-        Message::Request { .. } => "request",
-        Message::Piece { .. } => "piece",
-        Message::Cancel { .. } => "cancel",
-        Message::Port(_) => "port",
-        Message::Unknown { .. } => "an extension message",
     }
 }

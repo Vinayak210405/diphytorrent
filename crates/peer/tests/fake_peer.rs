@@ -112,6 +112,10 @@ async fn fake_seeder<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, sc: Script) {
     }
 
     let mut bf = Bitfield::full(NUM_PIECES);
+    if sc.second_bitfield {
+        bf = Bitfield::empty(NUM_PIECES);
+        bf.set(0);
+    }
     if sc.lacks_piece || sc.have_later {
         bf = Bitfield::empty(NUM_PIECES);
         for i in (0..NUM_PIECES).filter(|&i| i != INDEX) {
@@ -142,9 +146,13 @@ async fn fake_seeder<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, sc: Script) {
         write(&mut s, &Message::Bitfield(bytes).encode(), sc.trickle).await;
     }
     if sc.second_bitfield {
+        // The first bitfield (above) only had piece 0; this one adds the
+        // piece we want. Both must be merged.
+        let mut second = Bitfield::empty(NUM_PIECES);
+        second.set(INDEX);
         write(
             &mut s,
-            &Message::Bitfield(bf.as_bytes().to_vec()).encode(),
+            &Message::Bitfield(second.as_bytes().to_vec()).encode(),
             false,
         )
         .await;
@@ -379,12 +387,16 @@ async fn accepts_chatter_before_bitfield_and_merges_haves() {
 }
 
 #[tokio::test]
-async fn second_bitfield_rejected() {
+async fn split_bitfield_is_merged() {
     let sc = Script {
         second_bitfield: true,
         ..Default::default()
     };
-    assert!(matches!(run(sc).await, Err(PeerError::Protocol(_))));
+    let (data, stats) = run_with_stats(sc).await.unwrap();
+    assert_eq!(data, piece_data());
+    assert_eq!(stats.bitfields, 2);
+    // Piece 0 from the first bitfield + piece INDEX from the second.
+    assert_eq!(stats.peer_pieces, 2);
 }
 
 #[tokio::test]
