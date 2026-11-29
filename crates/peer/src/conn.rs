@@ -123,6 +123,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConn<S> {
         })
     }
 
+    /// The underlying stream (e.g. to ask an [`crate::MseStream`] whether
+    /// it's encrypted).
+    pub fn stream(&self) -> &S {
+        &self.stream
+    }
+
     /// Read the next message. Handles messages split across reads and
     /// several messages arriving in one read.
     pub async fn recv(&mut self) -> Result<Message, PeerError> {

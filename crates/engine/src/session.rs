@@ -9,7 +9,7 @@ use diphy_peer::ext::{
 };
 use diphy_peer::metadata::{MetadataMsg, num_pieces, piece_range};
 use diphy_peer::{
-    BLOCK_SIZE, Bitfield, Handshake, Message, OurExtensions, PeerConn, PeerError, connect_tcp,
+    BLOCK_SIZE, Bitfield, Handshake, Message, OurExtensions, PeerConn, PeerError, mse,
 };
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -141,6 +141,8 @@ pub struct SessionStats {
     pub bytes: u64,
     pub uploaded: u64,
     pub client: String,
+    /// RC4-encrypted connection (MSE).
+    pub encrypted: bool,
 }
 
 pub(crate) async fn run(
@@ -162,7 +164,16 @@ pub(crate) async fn run(
     let n = shared.num_pieces;
     let conn = match origin {
         Origin::Outgoing(addr) => {
-            let stream = match connect_tcp(addr, cfg.connect_timeout).await {
+            // Encrypted first (per policy), plaintext fallback.
+            let stream = match mse::connect(
+                addr,
+                &shared.info_hash,
+                cfg.encryption,
+                cfg.connect_timeout,
+                cfg.handshake_timeout,
+            )
+            .await
+            {
                 Ok(s) => s,
                 Err(e) => return (Exit::Error(e), stats),
             };
@@ -170,7 +181,18 @@ pub(crate) async fn run(
         }
         Origin::Incoming(stream, _) => {
             let _ = stream.set_nodelay(true);
-            PeerConn::accept_handshake(stream, &ours, n, cfg.handshake_timeout).await
+            // Plain BitTorrent or MSE: told apart by the first bytes.
+            match mse::accept(
+                stream,
+                &shared.info_hash,
+                cfg.encryption,
+                cfg.handshake_timeout,
+            )
+            .await
+            {
+                Ok(s) => PeerConn::accept_handshake(s, &ours, n, cfg.handshake_timeout).await,
+                Err(e) => return (Exit::Error(e), stats),
+            }
         }
     };
     let conn = match conn {
@@ -179,6 +201,11 @@ pub(crate) async fn run(
     };
     stats.handshake_ok = true;
     stats.client = conn.remote.client_tag();
+    stats.encrypted = conn.stream().is_encrypted();
+    shared.handshakes.fetch_add(1, Ordering::Relaxed);
+    if stats.encrypted {
+        shared.encrypted.fetch_add(1, Ordering::Relaxed);
+    }
 
     // One connection per peer. When two peers dial each other at the same
     // time (common with PEX), each side ends up with two connections and
