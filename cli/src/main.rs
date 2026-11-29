@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use diphy_core::{Magnet, Metainfo};
 use std::path::{Path, PathBuf};
 
@@ -17,6 +17,27 @@ mod peers;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Protocol encryption (MSE/PE).
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum EncryptionArg {
+    /// Try encrypted first, fall back to plaintext; accept both
+    Prefer,
+    /// Encrypted connections only
+    Require,
+    /// Plain BitTorrent only
+    Off,
+}
+
+impl From<EncryptionArg> for diphy_engine::Encryption {
+    fn from(e: EncryptionArg) -> Self {
+        match e {
+            EncryptionArg::Prefer => diphy_engine::Encryption::Prefer,
+            EncryptionArg::Require => diphy_engine::Encryption::Require,
+            EncryptionArg::Off => diphy_engine::Encryption::Off,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -86,6 +107,9 @@ enum Command {
         /// Don't use the DHT (find peers through trackers and PEX only)
         #[arg(long)]
         no_dht: bool,
+        /// Protocol encryption: prefer, require or off
+        #[arg(long, value_enum, default_value = "prefer")]
+        encryption: EncryptionArg,
         /// Log tracker results and peer statistics
         #[arg(short, long)]
         verbose: bool,
@@ -112,6 +136,9 @@ enum Command {
         /// Don't use the DHT (find peers through trackers and PEX only)
         #[arg(long)]
         no_dht: bool,
+        /// Protocol encryption: prefer, require or off
+        #[arg(long, value_enum, default_value = "prefer")]
+        encryption: EncryptionArg,
         /// Log tracker results and peer statistics
         #[arg(short, long)]
         verbose: bool,
@@ -207,6 +234,7 @@ fn main() -> Result<()> {
             verbose,
             trackers,
             no_dht,
+            encryption,
         } => {
             let source = source_with_trackers(load_source(&torrent)?, trackers);
             let opts = download::Options {
@@ -218,6 +246,7 @@ fn main() -> Result<()> {
                 numwant,
                 recheck,
                 no_dht,
+                encryption: encryption.into(),
                 verbose,
             };
             runtime()?.block_on(download::run(source, &opts))
@@ -231,6 +260,7 @@ fn main() -> Result<()> {
             verbose,
             trackers,
             no_dht,
+            encryption,
         } => {
             let source = match load_source(&torrent)? {
                 download::Source::Magnet(mg) => {
@@ -257,6 +287,7 @@ fn main() -> Result<()> {
                 numwant: 50,
                 recheck: false,
                 no_dht,
+                encryption: encryption.into(),
                 verbose,
             };
             runtime()?.block_on(download::run(source, &opts))

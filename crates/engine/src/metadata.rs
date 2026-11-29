@@ -11,7 +11,7 @@ use diphy_peer::ext::{
     ExtHandshake, HANDSHAKE_ID, MAX_PEX_ADDED, OUR_UT_METADATA_ID, OUR_UT_PEX_ID, Pex,
 };
 use diphy_peer::metadata::{MAX_METADATA_SIZE, MetadataMsg, num_pieces, piece_range};
-use diphy_peer::{Handshake, Message, OurExtensions, PeerConn, PeerError, connect_tcp};
+use diphy_peer::{Encryption, Handshake, Message, OurExtensions, PeerConn, PeerError, mse};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -38,6 +38,8 @@ pub struct MetadataConfig {
     pub dht_port: Option<u16>,
     /// Where to send DHT nodes learned from peers' `port` messages.
     pub dht_nodes: Option<mpsc::UnboundedSender<SocketAddr>>,
+    /// Protocol encryption policy, as for the download.
+    pub encryption: Encryption,
 }
 
 impl Default for MetadataConfig {
@@ -52,6 +54,7 @@ impl Default for MetadataConfig {
             listen_port: None,
             dht_port: None,
             dht_nodes: None,
+            encryption: Encryption::Prefer,
         }
     }
 }
@@ -225,9 +228,15 @@ async fn attempt(
     cfg: &MetadataConfig,
     out: &mut Outcome,
 ) -> Result<Vec<u8>, Failure> {
-    let stream = connect_tcp(addr, cfg.connect_timeout)
-        .await
-        .map_err(|_| Failure::Unreachable)?;
+    let stream = mse::connect(
+        addr,
+        &info_hash,
+        cfg.encryption,
+        cfg.connect_timeout,
+        cfg.handshake_timeout,
+    )
+    .await
+    .map_err(|_| Failure::Unreachable)?;
     let mut ours = Handshake::new(info_hash, our_id).with_extensions();
     if cfg.dht_port.is_some() {
         ours = ours.with_dht();

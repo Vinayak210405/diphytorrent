@@ -11,7 +11,7 @@
 use anyhow::{Context, Result};
 use diphy_core::{InfoHash, Magnet, Metainfo, PeerId};
 use diphy_engine::{
-    DhtLink, EngineConfig, MetadataConfig, MetadataProgress, Phase, Progress, download,
+    DhtLink, Encryption, EngineConfig, MetadataConfig, MetadataProgress, Phase, Progress, download,
     fetch_metadata, listen,
 };
 use diphy_tracker::{
@@ -48,6 +48,7 @@ pub struct Options {
     pub recheck: bool,
     /// Don't use the DHT (trackers and PEX only).
     pub no_dht: bool,
+    pub encryption: Encryption,
     pub verbose: bool,
 }
 
@@ -173,6 +174,11 @@ pub async fn run(source: Source, opts: &Options) -> Result<()> {
             }
         }
     };
+    match opts.encryption {
+        Encryption::Prefer => println!("Encryption: preferred (plaintext peers still allowed)"),
+        Encryption::Require => println!("Encryption: required (encrypted peers only)"),
+        Encryption::Off => println!("Encryption: off"),
+    }
     if opts.max_upload_kib > 0 {
         println!("Upload:    limited to {} KiB/s", opts.max_upload_kib);
     }
@@ -254,6 +260,7 @@ pub async fn run(source: Source, opts: &Options) -> Result<()> {
                 listen_port: Some(port),
                 dht_port: dht_link.as_ref().map(|d| d.port),
                 dht_nodes: dht_link.as_ref().map(|d| d.nodes.clone()),
+                encryption: opts.encryption,
                 ..MetadataConfig::default()
             };
             let fetched = fetch_metadata(
@@ -321,6 +328,7 @@ pub async fn run(source: Source, opts: &Options) -> Result<()> {
         seed: opts.seed,
         max_upload_rate: (opts.max_upload_kib > 0).then(|| opts.max_upload_kib * 1024),
         dht: dht_link.filter(|_| !meta.info.private),
+        encryption: opts.encryption,
         ..EngineConfig::default()
     };
     let result = download(
@@ -399,6 +407,12 @@ pub async fn run(source: Source, opts: &Options) -> Result<()> {
         println!(
             "  via PEX:    {n} peer address{} learned from other peers",
             if n == 1 { "" } else { "es" }
+        );
+    }
+    if summary.connections > 0 {
+        println!(
+            "  encrypted:  {} of {} peer connection(s)",
+            summary.encrypted, summary.connections
         );
     }
     if summary.hash_failures > 0 {

@@ -29,6 +29,8 @@ pub enum PeerError {
     Timeout(&'static str),
     #[error("piece {0} failed its SHA-1 check")]
     HashMismatch(u32),
+    #[error("encryption handshake failed: {0}")]
+    Encryption(String),
 }
 
 impl PeerError {
@@ -51,6 +53,7 @@ impl PeerError {
             PeerError::PeerLacksPiece(_) => "lacks piece",
             PeerError::Timeout(_) => "stalled",
             PeerError::HashMismatch(_) => "bad data",
+            PeerError::Encryption(_) => "encryption failed",
         }
     }
 }

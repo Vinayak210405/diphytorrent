@@ -2,7 +2,7 @@
 
 Our own BitTorrent engine, written in Rust, aiming for a µTorrent-style desktop client.
 
-**Status:** downloads and seeds whole torrents (v1) from `.torrent` files or magnet links, finding peers through HTTP/HTTPS/UDP trackers, the DHT and PEX, over IPv4 and IPv6, with SHA-1 verification, resume, tit-for-tat uploading, and protection against peers sending bad data.
+**Status:** downloads and seeds whole torrents (v1) from `.torrent` files or magnet links, finding peers through HTTP/HTTPS/UDP trackers, the DHT and PEX, over IPv4 and IPv6, with protocol encryption, with SHA-1 verification, resume, tit-for-tat uploading, and protection against peers sending bad data.
 
 ## Layout
 
@@ -11,7 +11,8 @@ crates/
   bencode/   strict bencode decoder/encoder + raw-span lookup for info hashes
   core/      engine core: metainfo parsing, magnet links, InfoHash, PeerId
   tracker/   tracker announces: HTTP/HTTPS and UDP (BEP 15)
-  peer/      peer wire protocol: handshake, messages, bitfield, PEX, ut_metadata
+  peer/      peer wire protocol: handshake, messages, bitfield, PEX, ut_metadata,
+             protocol encryption (MSE/PE)
   engine/    engine: piece picker, storage, resume, choker, listener, swarm,
              magnet metadata fetching
   dht/       mainline DHT (BEP 5 + BEP 32): routing table, lookups, announces
@@ -41,6 +42,8 @@ cargo run -p diphy-cli -- download "magnet:?xt=urn:btih:..." -o D:\Downloads
 # DHT only, no trackers: a test that the DHT works on this network.
 cargo run -p diphy-cli -- dht "magnet:?xt=urn:btih:..."
 cargo run -p diphy-cli -- download path\to\file.torrent --no-dht
+# Protocol encryption: prefer (default), require, or off.
+cargo run -p diphy-cli -- download path\to\file.torrent --encryption require
 ```
 
 A magnet download first fetches the torrent's metadata from peers and saves it as `<info hash>.torrent` in the output folder; running the same magnet link again reuses it (and resumes the data). The DHT routing table is kept in `%APPDATA%\Diphytorrent\dht.dat` (Windows) or `~/.config/diphytorrent/dht.dat`, so later runs rejoin the DHT in a second.
@@ -57,7 +60,7 @@ Check the printed info hash against qBittorrent (torrent Properties → General 
 5b. ~~Uploading/seeding (unchoking peers, serving requests)~~
 6. ~~UDP trackers (BEP 15)~~
 7. ~~PEX (BEP 11)~~ · ~~Magnet links (BEP 9) + DHT (BEP 5, BEP 32)~~
-7b. Protocol encryption (MSE/PE)
+7b. ~~Protocol encryption (MSE/PE)~~
 8. µTP (BEP 29)
 9. Tauri desktop app + web UI
 10. BitTorrent v2 (BEP 52)
@@ -82,6 +85,7 @@ Check the printed info hash against qBittorrent (torrent Properties → General 
 - **The DHT (BEP 5) runs one node per address family** (IPv4 and IPv6, BEP 32) on the same UDP port number as the TCP listener. Each node is a single task that owns its state: a 160-bucket Kademlia routing table, pending queries, lookups and the peers announced to it. Lookups ask 3 nodes at a time and stop when the 8 closest have answered; slow nodes stop blocking after ~1 s. Protections: replies must come from the address we asked (forged transaction ids are ignored); nodes enter the routing table as trusted only after answering us; one node per IP; a known id keeps its address; announce tokens are bound to the sender's IP and expire in 5-10 minutes; incoming queries are rate-limited; every list from the network is capped. Windows' "connection reset" errors on UDP sockets are ignored.
 - **Magnet links (BEP 9).** Metadata is fetched from up to 12 peers at once, each attempt getting the whole info dictionary from one peer and checking its SHA-1 against the info hash, so lying peers can't slip in fake metadata. Our sessions serve metadata to others (with a request limit). The DHT handshake bit and `port` message (BEP 5) connect peers' DHT nodes to ours.
 - **Private torrents (BEP 27) never use the DHT, PEX or metadata exchange.**
+- **Protocol encryption (MSE/PE).** A Diffie-Hellman exchange (768-bit prime) and RC4 (first 1 KiB of keystream discarded) hide the BitTorrent protocol from traffic inspection; the info hash never crosses the wire. Default `prefer`: dial encrypted first and fall back to plaintext for peers that don't speak MSE (spotted at once when they answer with a plaintext handshake), accept both kinds of incoming connection (told apart by the first 20 bytes), and pick RC4 over plaintext when both are offered. `require` refuses plaintext both ways; `off` is plain BitTorrent. Tested against a by-the-book implementation of the spec written separately in the tests, not just against itself. It's obfuscation, not real security.
 - **Errors never include the announce URL**, so private-tracker passkeys don't end up in logs.
 - **Honest announces.** The real listening port and upload total are reported; a seed that started complete never sends `completed`.
 - **Resume data is only saved after a flush**, so it never claims a piece that isn't on disk. It's written to a temp file and renamed into place.

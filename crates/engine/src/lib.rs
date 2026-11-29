@@ -19,6 +19,7 @@ pub mod session;
 pub mod storage;
 pub mod swarm;
 
+pub use diphy_peer::Encryption;
 pub use metadata::{FetchedMetadata, MetadataConfig, MetadataProgress, fetch_metadata};
 pub use swarm::{DhtLink, EngineConfig, EngineError, Phase, Progress, Summary, download};
 

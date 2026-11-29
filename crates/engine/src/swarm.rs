@@ -4,7 +4,7 @@
 //! whether they came from an HTTP tracker, a UDP tracker, the DHT or PEX.
 
 use diphy_core::Metainfo;
-use diphy_peer::Bitfield;
+use diphy_peer::{Bitfield, Encryption};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -70,6 +70,10 @@ pub struct EngineConfig {
     /// `port` message), and peers' DHT ports are sent to it. Ignored for
     /// private torrents (BEP 27).
     pub dht: Option<DhtLink>,
+    /// Protocol encryption (MSE/PE): try it first when dialling and accept
+    /// both kinds of incoming connection (`Prefer`), insist on it
+    /// (`Require`), or never use it (`Off`).
+    pub encryption: Encryption,
 }
 
 /// Connects the engine to a DHT node running elsewhere.
@@ -107,6 +111,7 @@ impl Default for EngineConfig {
             pex: true,
             pex_interval: Duration::from_secs(60),
             dht: None,
+            encryption: Encryption::Prefer,
         }
     }
 }
@@ -183,6 +188,10 @@ pub struct Summary {
     pub exits: BTreeMap<&'static str, u32>,
     pub uploaded: u64,
     pub pex_learned: u64,
+    /// Peer connections that completed a handshake, and how many of those
+    /// were encrypted.
+    pub connections: u64,
+    pub encrypted: u64,
 }
 
 pub(crate) enum VerifyMsg {
@@ -226,6 +235,9 @@ pub(crate) struct Shared {
     /// The info dictionary, served to peers fetching it for a magnet link
     /// (BEP 9). `None` for private torrents.
     pub metadata: Option<Arc<[u8]>>,
+    /// Handshakes completed / of those, encrypted.
+    pub handshakes: AtomicU64,
+    pub encrypted: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -326,6 +338,8 @@ pub async fn download(
                         exits: BTreeMap::new(),
                         uploaded: 0,
                         pex_learned: 0,
+                        connections: 0,
+                        encrypted: 0,
                     });
                 }
             }
@@ -377,6 +391,8 @@ pub async fn download(
         pex_learned: AtomicU64::new(0),
         dht: cfg.dht.clone().filter(|_| !info.private),
         metadata: (!info.private).then(|| meta.info_bytes.clone()),
+        handshakes: AtomicU64::new(0),
+        encrypted: AtomicU64::new(0),
     });
 
     // ---- verifier: hash, write, mark ---------------------------------------
@@ -665,6 +681,8 @@ pub async fn download(
         exits,
         uploaded: shared.uploaded.load(Ordering::Relaxed),
         pex_learned: shared.pex_learned.load(Ordering::Relaxed),
+        connections: shared.handshakes.load(Ordering::Relaxed),
+        encrypted: shared.encrypted.load(Ordering::Relaxed),
     })
 }
 
