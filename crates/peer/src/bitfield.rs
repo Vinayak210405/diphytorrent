@@ -62,6 +62,14 @@ impl Bitfield {
         }
     }
 
+    /// Add every piece `other` has. Both must describe the same torrent.
+    pub fn union_with(&mut self, other: &Bitfield) {
+        debug_assert_eq!(self.num_pieces, other.num_pieces);
+        for (a, b) in self.bytes.iter_mut().zip(&other.bytes) {
+            *a |= *b;
+        }
+    }
+
     pub fn count(&self) -> u32 {
         self.bytes.iter().map(|b| b.count_ones()).sum()
     }
@@ -96,6 +104,15 @@ mod tests {
         assert!(Bitfield::from_bytes(&[0xD0, 0x40, 0], 10).is_err()); // too long
         assert!(Bitfield::from_bytes(&[0xD0, 0x60], 10).is_err()); // spare bit set
         assert!(Bitfield::from_bytes(&[0xFF], 8).is_ok()); // no spare bits
+    }
+
+    #[test]
+    fn union() {
+        let mut a = Bitfield::from_bytes(&[0x80, 0x00], 10).unwrap(); // piece 0
+        let b = Bitfield::from_bytes(&[0x00, 0x40], 10).unwrap(); // piece 9
+        a.union_with(&b);
+        assert!(a.has(0) && a.has(9));
+        assert_eq!(a.count(), 2);
     }
 
     #[test]
