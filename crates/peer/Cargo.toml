@@ -8,7 +8,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-diphy-core.workspace = true
 sha1.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
