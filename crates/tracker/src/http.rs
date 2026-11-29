@@ -8,6 +8,9 @@ use crate::error::TrackerError;
 use crate::request::{AnnounceRequest, build_announce_url};
 use crate::response::{AnnounceResponse, parse_announce_response, snippet};
 
+/// Default back-off between announce retries: 3 attempts over ~6 s.
+pub const DEFAULT_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(4)];
+
 #[derive(Debug, Clone)]
 pub struct HttpTrackerConfig {
     /// Time allowed to open the TCP + TLS connection.
@@ -64,6 +67,31 @@ impl HttpTracker {
             .build()
             .map_err(|e| TrackerError::Http(error_chain(&e)))?;
         Ok(HttpTracker { client, config })
+    }
+
+    /// Like [`announce`](Self::announce), but retries temporary failures
+    /// (5xx, 429, timeouts, connection errors) after each delay in `delays`.
+    /// Returns the last error if every attempt fails, plus how many attempts
+    /// were made.
+    pub async fn announce_with_retry(
+        &self,
+        announce_url: &str,
+        req: &AnnounceRequest,
+        delays: &[Duration],
+    ) -> (Result<AnnounceResponse, TrackerError>, usize) {
+        let mut attempts = 1;
+        let mut result = self.announce(announce_url, req).await;
+        for delay in delays {
+            match &result {
+                Err(e) if e.is_transient() => {
+                    tokio::time::sleep(*delay).await;
+                    attempts += 1;
+                    result = self.announce(announce_url, req).await;
+                }
+                _ => break,
+            }
+        }
+        (result, attempts)
     }
 
     /// Announce to one tracker and return its peer list.

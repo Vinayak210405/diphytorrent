@@ -13,6 +13,7 @@ diphy-core.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+tokio = { workspace = true }
 
 [dev-dependencies]
 tokio.workspace = true

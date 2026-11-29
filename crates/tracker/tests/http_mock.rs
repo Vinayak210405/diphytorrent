@@ -322,3 +322,79 @@ async fn forced_ipv4_local_address() {
     client.announce(&base, &request()).await.unwrap();
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn retries_503_then_succeeds() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let (base, _) = serve(Arc::new(move |_| {
+        if c.fetch_add(1, Ordering::SeqCst) < 2 {
+            Some(http(
+                "503 Service Unavailable",
+                b"<html>503 Service Unavailable</html>",
+            ))
+        } else {
+            Some(http(
+                "200 OK",
+                b"d8:intervali60e5:peers6:\x01\x02\x03\x04\x1a\xe1e",
+            ))
+        }
+    }))
+    .await;
+    let delays = [Duration::from_millis(50), Duration::from_millis(50)];
+    let (res, attempts) = client(5000)
+        .announce_with_retry(&base, &request(), &delays)
+        .await;
+    assert_eq!(res.unwrap().peers.len(), 1);
+    assert_eq!(attempts, 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn gives_up_after_retries() {
+    let resp = http("503 Service Unavailable", b"busy");
+    let (base, seen) = serve(Arc::new(move |_| Some(resp.clone()))).await;
+    let delays = [Duration::from_millis(20), Duration::from_millis(20)];
+    let (res, attempts) = client(5000)
+        .announce_with_retry(&base, &request(), &delays)
+        .await;
+    assert!(matches!(res, Err(TrackerError::Status { status: 503, .. })));
+    assert_eq!(attempts, 3);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn does_not_retry_permanent_errors() {
+    for resp in [
+        http("404 Not Found", b"nope"),
+        http("200 OK", b"d14:failure reason17:torrent not founde"),
+        http("200 OK", b"<html>not bencode</html>"),
+    ] {
+        let (base, seen) = serve(Arc::new(move |_| Some(resp.clone()))).await;
+        let delays = [Duration::from_millis(20), Duration::from_millis(20)];
+        let (res, attempts) = client(5000)
+            .announce_with_retry(&base, &request(), &delays)
+            .await;
+        assert!(res.is_err());
+        assert_eq!(attempts, 1);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn transient_classification() {
+    let status = |s| TrackerError::Status {
+        status: s,
+        body: String::new(),
+    };
+    assert!(status(503).is_transient());
+    assert!(status(500).is_transient());
+    assert!(status(429).is_transient());
+    assert!(!status(404).is_transient());
+    assert!(!status(403).is_transient());
+    assert!(TrackerError::Timeout(5).is_transient());
+    assert!(TrackerError::Connect("refused".into()).is_transient());
+    assert!(!TrackerError::Failure("unregistered torrent".into()).is_transient());
+    assert!(!TrackerError::BadResponse("x".into()).is_transient());
+}

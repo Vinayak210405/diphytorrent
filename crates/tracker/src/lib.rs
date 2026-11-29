@@ -12,7 +12,7 @@ pub mod request;
 pub mod response;
 
 pub use error::TrackerError;
-pub use http::{HttpTracker, HttpTrackerConfig};
+pub use http::{DEFAULT_RETRY_DELAYS, HttpTracker, HttpTrackerConfig};
 pub use request::{AnnounceRequest, Event, build_announce_url, percent_encode_bytes};
 pub use response::{AnnounceResponse, parse_announce_response};
 
