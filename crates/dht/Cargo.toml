@@ -1,0 +1,22 @@
+[package]
+name = "diphy-dht"
+description = "Mainline DHT (BEP 5, BEP 32): find peers without trackers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bencode.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+getrandom.workspace = true
+socket2.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

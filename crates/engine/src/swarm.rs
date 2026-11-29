@@ -66,6 +66,19 @@ pub struct EngineConfig {
     pub pex: bool,
     /// How often to send PEX updates to each peer.
     pub pex_interval: Duration,
+    /// Our DHT node, if running: advertised to peers (handshake bit and
+    /// `port` message), and peers' DHT ports are sent to it. Ignored for
+    /// private torrents (BEP 27).
+    pub dht: Option<DhtLink>,
+}
+
+/// Connects the engine to a DHT node running elsewhere.
+#[derive(Debug, Clone)]
+pub struct DhtLink {
+    /// Our DHT node's UDP port.
+    pub port: u16,
+    /// Receives `ip:port` of peers' DHT nodes (from their `port` messages).
+    pub nodes: mpsc::UnboundedSender<SocketAddr>,
 }
 
 impl Default for EngineConfig {
@@ -93,6 +106,7 @@ impl Default for EngineConfig {
             optimistic_interval: Duration::from_secs(30),
             pex: true,
             pex_interval: Duration::from_secs(60),
+            dht: None,
         }
     }
 }
@@ -109,6 +123,9 @@ pub enum EngineError {
 pub enum Phase {
     #[default]
     Starting,
+    /// Magnet link: getting the torrent's metadata from peers. Set by the
+    /// caller before the engine starts (the engine needs the metadata).
+    FetchingMetadata,
     /// Hashing existing data on disk.
     Checking {
         done: u32,
@@ -148,6 +165,9 @@ pub struct Progress {
     pub upload_rate: f64,
     /// Peer addresses learned through PEX.
     pub pex_learned: u64,
+    /// Every piece was already on disk when the engine started (a seed
+    /// mustn't tell trackers it "completed" a download).
+    pub started_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +221,11 @@ pub(crate) struct Shared {
     /// Peers learned from PEX go to the swarm's peer pool.
     pub pex_tx: mpsc::UnboundedSender<SocketAddr>,
     pub pex_learned: AtomicU64,
+    /// Our DHT node (`None` for private torrents).
+    pub dht: Option<DhtLink>,
+    /// The info dictionary, served to peers fetching it for a magnet link
+    /// (BEP 9). `None` for private torrents.
+    pub metadata: Option<Arc<[u8]>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -308,6 +333,8 @@ pub async fn download(
         None => Bitfield::empty(num_pieces),
     };
     let resumed_pieces = have.count();
+    progress.started_complete = resumed_pieces == num_pieces;
+    let _ = progress_tx.send(progress.clone());
     save_resume(&storage, &resume_file, info_hash, &have, &file_sizes).await?;
 
     let max_partial = (cfg.max_buffer_bytes / info.piece_length.max(1)).clamp(4, 1024) as usize;
@@ -348,6 +375,8 @@ pub async fn download(
         listen_addrs: Mutex::new(HashMap::new()),
         pex_tx,
         pex_learned: AtomicU64::new(0),
+        dht: cfg.dht.clone().filter(|_| !info.private),
+        metadata: (!info.private).then(|| meta.info_bytes.clone()),
     });
 
     // ---- verifier: hash, write, mark ---------------------------------------

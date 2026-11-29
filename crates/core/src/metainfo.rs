@@ -7,6 +7,7 @@
 use bencode::Value;
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use thiserror::Error;
 
 use crate::hash::InfoHash;
@@ -46,6 +47,10 @@ pub struct Metainfo {
     pub creation_date: Option<i64>,
     pub info: Info,
     pub info_hash: InfoHash,
+    /// The `info` dictionary exactly as it was encoded: what the info hash
+    /// is computed from, and what we send peers that ask for the metadata
+    /// of a magnet link (BEP 9).
+    pub info_bytes: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,7 +109,7 @@ impl Metainfo {
         // could reorder keys or drop fields and silently change the hash.
         let span =
             bencode::dict_value_span(data, b"info")?.ok_or(MetainfoError::Missing("info"))?;
-        let digest: [u8; 20] = Sha1::digest(&data[span]).into();
+        let digest: [u8; 20] = Sha1::digest(&data[span.clone()]).into();
         let info_hash = InfoHash::V1(digest);
 
         let info_val = dict
@@ -128,7 +133,55 @@ impl Metainfo {
                 .and_then(Value::as_int),
             info,
             info_hash,
+            info_bytes: Arc::from(&data[span.clone()]),
         })
+    }
+
+    /// Build a torrent from a bare `info` dictionary, e.g. metadata fetched
+    /// from peers for a magnet link. `trackers` become one tier.
+    pub fn from_info_bytes(info_bytes: &[u8], trackers: Vec<String>) -> Result<Self> {
+        let v = bencode::decode(info_bytes)?;
+        let info = parse_info(&v)?;
+        let digest: [u8; 20] = Sha1::digest(info_bytes).into();
+        Ok(Metainfo {
+            announce: None,
+            announce_list: if trackers.is_empty() {
+                Vec::new()
+            } else {
+                vec![trackers]
+            },
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            info,
+            info_hash: InfoHash::V1(digest),
+            info_bytes: Arc::from(info_bytes),
+        })
+    }
+
+    /// A `.torrent` file for this torrent. The info dictionary is copied
+    /// byte for byte, so the file has the same info hash.
+    pub fn to_torrent_bytes(&self) -> Vec<u8> {
+        // Keys must be in sorted order: announce < announce-list < info.
+        let mut out = b"d".to_vec();
+        if let Some(a) = &self.announce {
+            out.extend_from_slice(b"8:announce");
+            bencode::encode_into(&Value::from(a.as_str()), &mut out);
+        }
+        if !self.announce_list.is_empty() {
+            out.extend_from_slice(b"13:announce-list");
+            let tiers = Value::List(
+                self.announce_list
+                    .iter()
+                    .map(|t| Value::List(t.iter().map(|u| Value::from(u.as_str())).collect()))
+                    .collect(),
+            );
+            bencode::encode_into(&tiers, &mut out);
+        }
+        out.extend_from_slice(b"4:info");
+        out.extend_from_slice(&self.info_bytes);
+        out.push(b'e');
+        out
     }
 
     /// All tracker URLs, tiers flattened, duplicates removed, `announce` first.
@@ -534,6 +587,40 @@ mod tests {
             ("length", (-5).into()),
         ]);
         assert!(Metainfo::from_bytes(&torrent(negative)).is_err());
+    }
+
+    #[test]
+    fn from_info_bytes_and_back_to_a_torrent_file() {
+        // Unsorted keys inside info: the bytes must survive untouched.
+        let info = b"d6:lengthi5e4:name1:x12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae";
+        let m = Metainfo::from_info_bytes(info, vec!["udp://t.example:1".into()]).unwrap();
+        assert_eq!(m.info.name, "x");
+        assert_eq!(&*m.info_bytes, &info[..]);
+        let expected: [u8; 20] = Sha1::digest(info).into();
+        assert_eq!(m.info_hash, InfoHash::V1(expected));
+        assert_eq!(m.trackers(), vec!["udp://t.example:1".to_string()]);
+        // Round trip through a .torrent file keeps the hash and trackers.
+        let file = m.to_torrent_bytes();
+        let back = Metainfo::from_bytes(&file).unwrap();
+        assert_eq!(back.info_hash, m.info_hash);
+        assert_eq!(back.trackers(), m.trackers());
+        assert_eq!(&*back.info_bytes, &info[..]);
+        // No trackers; a parsed torrent with `announce` round-trips too.
+        let bare = Metainfo::from_info_bytes(info, vec![]).unwrap();
+        assert!(bare.trackers().is_empty());
+        let again = Metainfo::from_bytes(&bare.to_torrent_bytes()).unwrap();
+        assert_eq!(again.info_hash, m.info_hash);
+        let t = torrent(single_file_info());
+        let parsed = Metainfo::from_bytes(&t).unwrap();
+        let re = Metainfo::from_bytes(&parsed.to_torrent_bytes()).unwrap();
+        assert_eq!(re.info_hash, parsed.info_hash);
+        assert_eq!(re.announce, parsed.announce);
+        // Not an info dict / trailing junk / invalid info: errors.
+        assert!(Metainfo::from_info_bytes(b"le", vec![]).is_err());
+        assert!(Metainfo::from_info_bytes(b"de", vec![]).is_err());
+        let mut junk = info.to_vec();
+        junk.push(b'x');
+        assert!(Metainfo::from_info_bytes(&junk, vec![]).is_err());
     }
 
     #[test]

@@ -16,11 +16,13 @@ pub mod error;
 pub mod ext;
 pub mod handshake;
 pub mod message;
+pub mod metadata;
 
 pub use bitfield::Bitfield;
 pub use conn::{PeerConn, connect_tcp, max_frame_len};
 pub use download::{DownloadConfig, DownloadStats, PieceJob, download_piece};
 pub use error::PeerError;
-pub use ext::{ExtHandshake, Pex};
+pub use ext::{ExtHandshake, OurExtensions, Pex};
 pub use handshake::Handshake;
 pub use message::{BLOCK_SIZE, Message};
+pub use metadata::MetadataMsg;

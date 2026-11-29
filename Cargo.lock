@@ -225,6 +225,7 @@ dependencies = [
  "anyhow",
  "clap",
  "diphy-core",
+ "diphy-dht",
  "diphy-engine",
  "diphy-peer",
  "diphy-tracker",
@@ -243,11 +244,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "diphy-dht"
+version = "0.1.0"
+dependencies = [
+ "diphy-bencode",
+ "getrandom 0.3.4",
+ "sha1",
+ "socket2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "diphy-engine"
 version = "0.1.0"
 dependencies = [
  "diphy-bencode",
  "diphy-core",
+ "diphy-dht",
  "diphy-peer",
  "getrandom 0.3.4",
  "sha1",

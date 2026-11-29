@@ -8,6 +8,10 @@
 //!
 //! BEP 11 (`ut_pex`): every minute or so, tell each peer which peers we've
 //! connected to (`added`) or lost (`dropped`) since last time.
+//!
+//! BEP 9 (`ut_metadata`): fetch a torrent's info dictionary from peers, for
+//! magnet links. The handshake's `metadata_size` says how big it is; see
+//! [`crate::metadata`] for the messages.
 
 use bencode::Value;
 use std::collections::BTreeMap;
@@ -19,6 +23,8 @@ use crate::error::PeerError;
 pub const HANDSHAKE_ID: u8 = 0;
 /// The id we ask peers to use when sending us `ut_pex`.
 pub const OUR_UT_PEX_ID: u8 = 1;
+/// The id we ask peers to use when sending us `ut_metadata`.
+pub const OUR_UT_METADATA_ID: u8 = 2;
 /// BEP 11: at most 50 added peers per message.
 pub const MAX_PEX_ADDED: usize = 50;
 
@@ -33,20 +39,44 @@ pub struct ExtHandshake {
     pub client: Option<String>,
     /// How many requests it will queue for us.
     pub reqq: Option<u32>,
+    /// The id the peer wants `ut_metadata` sent on.
+    pub ut_metadata: Option<u8>,
+    /// Size of the torrent's info dictionary, if the peer has it.
+    pub metadata_size: Option<u64>,
+}
+
+/// What we offer in our extension handshake.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OurExtensions {
+    pub listen_port: Option<u16>,
+    /// Offer `ut_pex` (never for private torrents, BEP 27).
+    pub pex: bool,
+    /// Offer `ut_metadata`: to fetch metadata (magnet links) or to serve it.
+    pub ut_metadata: bool,
+    /// We have the metadata, and it's this big.
+    pub metadata_size: Option<u64>,
 }
 
 impl ExtHandshake {
-    /// Payload of our handshake. `pex` = offer ut_pex (never for private
-    /// torrents, BEP 27).
-    pub fn ours(listen_port: Option<u16>, pex: bool) -> Vec<u8> {
+    /// Payload of our handshake.
+    pub fn ours(o: &OurExtensions) -> Vec<u8> {
         let mut m = BTreeMap::new();
-        if pex {
+        if o.pex {
             m.insert(b"ut_pex".to_vec(), Value::Int(OUR_UT_PEX_ID as i64));
+        }
+        if o.ut_metadata {
+            m.insert(
+                b"ut_metadata".to_vec(),
+                Value::Int(OUR_UT_METADATA_ID as i64),
+            );
         }
         let mut d = BTreeMap::new();
         d.insert(b"m".to_vec(), Value::Dict(m));
-        if let Some(p) = listen_port {
+        if let Some(p) = o.listen_port {
             d.insert(b"p".to_vec(), Value::Int(p as i64));
+        }
+        if let (true, Some(size)) = (o.ut_metadata, o.metadata_size) {
+            d.insert(b"metadata_size".to_vec(), Value::Int(size as i64));
         }
         d.insert(
             b"v".to_vec(),
@@ -63,12 +93,20 @@ impl ExtHandshake {
         if v.as_dict().is_none() {
             return Err(bad("not a dictionary"));
         }
-        let ut_pex = v
-            .get("m")
-            .and_then(|m| m.get("ut_pex"))
+        let ext_id = |name: &str| {
+            v.get("m")
+                .and_then(|m| m.get(name))
+                .and_then(Value::as_int)
+                .filter(|&id| (1..=255).contains(&id)) // 0 = disabled
+                .map(|id| id as u8)
+        };
+        let ut_pex = ext_id("ut_pex");
+        let ut_metadata = ext_id("ut_metadata");
+        let metadata_size = v
+            .get("metadata_size")
             .and_then(Value::as_int)
-            .filter(|&id| (1..=255).contains(&id)) // 0 = disabled
-            .map(|id| id as u8);
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|&n| n > 0);
         let listen_port = v
             .get("p")
             .and_then(Value::as_int)
@@ -87,6 +125,8 @@ impl ExtHandshake {
             listen_port,
             client,
             reqq,
+            ut_metadata,
+            metadata_size,
         })
     }
 }
@@ -179,14 +219,35 @@ mod tests {
 
     #[test]
     fn our_handshake_round_trips() {
-        let h = ExtHandshake::decode(&ExtHandshake::ours(Some(6881), true)).unwrap();
+        let o = OurExtensions {
+            listen_port: Some(6881),
+            pex: true,
+            ut_metadata: true,
+            metadata_size: Some(31_337),
+        };
+        let h = ExtHandshake::decode(&ExtHandshake::ours(&o)).unwrap();
         assert_eq!(h.ut_pex, Some(OUR_UT_PEX_ID));
+        assert_eq!(h.ut_metadata, Some(OUR_UT_METADATA_ID));
+        assert_eq!(h.metadata_size, Some(31_337));
         assert_eq!(h.listen_port, Some(6881));
         assert!(h.client.unwrap().starts_with("Diphytorrent"));
-        // Private torrent: no ut_pex offered.
-        let h = ExtHandshake::decode(&ExtHandshake::ours(None, false)).unwrap();
-        assert_eq!(h.ut_pex, None);
+        // Private torrent: no ut_pex, no metadata.
+        let h = ExtHandshake::decode(&ExtHandshake::ours(&OurExtensions::default())).unwrap();
+        assert_eq!(
+            (h.ut_pex, h.ut_metadata, h.metadata_size),
+            (None, None, None)
+        );
         assert_eq!(h.listen_port, None);
+        // Fetching metadata for a magnet: ut_metadata without a size.
+        let o = OurExtensions {
+            ut_metadata: true,
+            ..OurExtensions::default()
+        };
+        let h = ExtHandshake::decode(&ExtHandshake::ours(&o)).unwrap();
+        assert_eq!(
+            (h.ut_metadata, h.metadata_size),
+            (Some(OUR_UT_METADATA_ID), None)
+        );
     }
 
     #[test]
@@ -197,12 +258,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(h.ut_pex, Some(7));
+        assert_eq!(h.ut_metadata, Some(2));
         assert_eq!(h.listen_port, Some(51413));
         assert_eq!(h.client.as_deref(), Some("qBittorrent/5.3.1"));
         assert_eq!(h.reqq, Some(500));
         // ut_pex = 0 means "disabled"; bad port values are ignored.
         let h = ExtHandshake::decode(b"d1:md6:ut_pexi0ee1:pi70000ee").unwrap();
         assert_eq!((h.ut_pex, h.listen_port), (None, None));
+        // metadata_size must be positive; ids above 255 are invalid.
+        let h = ExtHandshake::decode(b"d1:md11:ut_metadatai300ee13:metadata_sizei-5ee").unwrap();
+        assert_eq!((h.ut_metadata, h.metadata_size), (None, None));
+        let h = ExtHandshake::decode(b"d1:md11:ut_metadatai3ee13:metadata_sizei40000ee").unwrap();
+        assert_eq!((h.ut_metadata, h.metadata_size), (Some(3), Some(40_000)));
         assert!(ExtHandshake::decode(b"le").is_err());
         assert!(ExtHandshake::decode(b"garbage").is_err());
     }

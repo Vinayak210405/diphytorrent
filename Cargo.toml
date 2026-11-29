@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bencode", "crates/core", "crates/tracker", "crates/peer", "crates/engine", "cli"]
+members = ["crates/bencode", "crates/core", "crates/tracker", "crates/peer", "crates/engine", "crates/dht", "cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,7 @@ diphy-core = { path = "crates/core" }
 diphy-tracker = { path = "crates/tracker" }
 diphy-peer = { path = "crates/peer" }
 diphy-engine = { path = "crates/engine" }
+diphy-dht = { path = "crates/dht" }
 sha1 = "0.10"
 thiserror = "2"
 anyhow = "1"

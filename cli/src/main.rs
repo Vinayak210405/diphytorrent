@@ -1,9 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use diphy_core::Metainfo;
+use diphy_core::{Magnet, Metainfo};
 use std::path::{Path, PathBuf};
 
 mod connect;
+mod dht;
 mod download;
 mod peers;
 
@@ -20,10 +21,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show what's inside a .torrent file, including its info hash.
+    /// Show what's inside a .torrent file (or a magnet link), including its info hash.
     Info {
-        /// Path to the .torrent file
-        torrent: PathBuf,
+        /// Path to the .torrent file, or a magnet link in quotes
+        torrent: String,
         /// List every file in a multi-file torrent
         #[arg(long)]
         files: bool,
@@ -56,8 +57,8 @@ enum Command {
     },
     /// Download the whole torrent (resumable: run it again to continue).
     Download {
-        /// Path to the .torrent file
-        torrent: PathBuf,
+        /// Path to the .torrent file, or a magnet link in quotes
+        torrent: String,
         /// Folder to save into
         #[arg(long, short = 'o', default_value = ".")]
         out_dir: PathBuf,
@@ -82,14 +83,17 @@ enum Command {
         /// Extra tracker URL to use (http, https or udp); can be repeated
         #[arg(long = "tracker", value_name = "URL")]
         trackers: Vec<String>,
+        /// Don't use the DHT (find peers through trackers and PEX only)
+        #[arg(long)]
+        no_dht: bool,
         /// Log tracker results and peer statistics
         #[arg(short, long)]
         verbose: bool,
     },
     /// Seed a torrent you already have (checks the data, then uploads until Ctrl+C).
     Seed {
-        /// Path to the .torrent file
-        torrent: PathBuf,
+        /// Path to the .torrent file (or a magnet link downloaded before)
+        torrent: String,
         /// Folder that contains the downloaded data
         #[arg(long, short = 'o', default_value = ".")]
         out_dir: PathBuf,
@@ -105,9 +109,26 @@ enum Command {
         /// Extra tracker URL to use (http, https or udp); can be repeated
         #[arg(long = "tracker", value_name = "URL")]
         trackers: Vec<String>,
+        /// Don't use the DHT (find peers through trackers and PEX only)
+        #[arg(long)]
+        no_dht: bool,
         /// Log tracker results and peer statistics
         #[arg(short, long)]
         verbose: bool,
+    },
+    /// Find peers for a torrent through the DHT alone (no trackers): a test of the DHT.
+    Dht {
+        /// A magnet link (in quotes), a .torrent file, or a 40-digit hex info hash
+        target: String,
+        /// UDP port for our DHT node
+        #[arg(long, default_value_t = 6881)]
+        port: u16,
+        /// Give up the lookup after this many seconds
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// Show at most this many peers (0 = all)
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     /// Connect to peers and download + SHA-1 verify one piece (end-to-end test).
     Connect {
@@ -140,6 +161,19 @@ enum Command {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Info { torrent, files } => info(&torrent, files),
+        Command::Dht {
+            target,
+            port,
+            timeout,
+            limit,
+        } => {
+            let opts = dht::Options {
+                port,
+                timeout_secs: timeout,
+                limit,
+            };
+            runtime()?.block_on(dht::run_command(&target, &opts))
+        }
         Command::Peers {
             torrent,
             all,
@@ -150,7 +184,7 @@ fn main() -> Result<()> {
             verbose,
             trackers,
         } => {
-            let m = with_trackers(load(&torrent)?, trackers);
+            let m = with_trackers(load(Path::new(&torrent))?, trackers);
             let opts = peers::Options {
                 all,
                 port,
@@ -172,8 +206,9 @@ fn main() -> Result<()> {
             max_upload,
             verbose,
             trackers,
+            no_dht,
         } => {
-            let m = with_trackers(load(&torrent)?, trackers);
+            let source = source_with_trackers(load_source(&torrent)?, trackers);
             let opts = download::Options {
                 out_dir,
                 port,
@@ -182,9 +217,10 @@ fn main() -> Result<()> {
                 max_peers,
                 numwant,
                 recheck,
+                no_dht,
                 verbose,
             };
-            runtime()?.block_on(download::run(&m, &opts))
+            runtime()?.block_on(download::run(source, &opts))
         }
         Command::Seed {
             torrent,
@@ -194,8 +230,24 @@ fn main() -> Result<()> {
             max_peers,
             verbose,
             trackers,
+            no_dht,
         } => {
-            let m = with_trackers(load(&torrent)?, trackers);
+            let source = match load_source(&torrent)? {
+                download::Source::Magnet(mg) => {
+                    // Seeding needs the metadata: use the one saved when
+                    // this magnet was downloaded.
+                    let cache = out_dir.join(format!("{}.torrent", mg.info_hash.to_hex()));
+                    if !cache.exists() {
+                        bail!(
+                            "no metadata for this magnet link in {}: download it first",
+                            out_dir.display()
+                        );
+                    }
+                    download::Source::Torrent(load(&cache)?)
+                }
+                t => t,
+            };
+            let source = source_with_trackers(source, trackers);
             let opts = download::Options {
                 out_dir,
                 port,
@@ -204,9 +256,10 @@ fn main() -> Result<()> {
                 max_peers,
                 numwant: 50,
                 recheck: false,
+                no_dht,
                 verbose,
             };
-            runtime()?.block_on(download::run(&m, &opts))
+            runtime()?.block_on(download::run(source, &opts))
         }
         Command::Connect {
             torrent,
@@ -218,7 +271,7 @@ fn main() -> Result<()> {
             verbose,
             trackers,
         } => {
-            let m = with_trackers(load(&torrent)?, trackers);
+            let m = with_trackers(load(Path::new(&torrent))?, trackers);
             let opts = connect::Options {
                 piece,
                 numwant,
@@ -252,13 +305,66 @@ fn with_trackers(mut m: Metainfo, extra: Vec<String>) -> Metainfo {
     m
 }
 
+fn is_magnet(s: &str) -> bool {
+    s.trim_start()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("magnet:"))
+}
+
+/// A .torrent path or a magnet link.
+fn load_source(arg: &str) -> Result<download::Source> {
+    if is_magnet(arg) {
+        Ok(download::Source::Magnet(
+            Magnet::parse(arg).context("parsing the magnet link")?,
+        ))
+    } else {
+        Ok(download::Source::Torrent(load(Path::new(arg))?))
+    }
+}
+
+fn source_with_trackers(source: download::Source, extra: Vec<String>) -> download::Source {
+    match source {
+        download::Source::Torrent(m) => download::Source::Torrent(with_trackers(m, extra)),
+        download::Source::Magnet(mut mg) => {
+            for t in extra {
+                let t = t.trim().to_string();
+                if !t.is_empty() && !mg.trackers.contains(&t) {
+                    mg.trackers.push(t);
+                }
+            }
+            download::Source::Magnet(mg)
+        }
+    }
+}
+
 fn load(path: &Path) -> Result<Metainfo> {
     let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     Metainfo::from_bytes(&data).with_context(|| format!("parsing {}", path.display()))
 }
 
-fn info(path: &Path, list_files: bool) -> Result<()> {
-    let m = load(path)?;
+fn info(arg: &str, list_files: bool) -> Result<()> {
+    if is_magnet(arg) {
+        let mg = Magnet::parse(arg).context("parsing the magnet link")?;
+        println!("Magnet link (the rest of the torrent's details come from peers)");
+        println!(
+            "Name:          {}",
+            mg.name.as_deref().unwrap_or("(not given)")
+        );
+        println!("Info hash:     {}", mg.info_hash);
+        if mg.trackers.is_empty() {
+            println!("Trackers:      none (DHT only)");
+        } else {
+            println!("Trackers:");
+            for t in &mg.trackers {
+                println!("  {t}");
+            }
+        }
+        for p in &mg.peers {
+            println!("Peer:          {p}");
+        }
+        return Ok(());
+    }
+    let m = load(Path::new(arg))?;
     let i = &m.info;
 
     println!("Name:          {}", i.name);
@@ -295,11 +401,15 @@ fn info(path: &Path, list_files: bool) -> Result<()> {
     if let Some(c) = &m.created_by {
         println!("Created by:    {c}");
     }
-    println!(
-        "Magnet:        magnet:?xt=urn:btih:{}&dn={}",
-        m.info_hash,
-        percent_encode(&i.name)
-    );
+    if !i.private {
+        let mg = Magnet {
+            info_hash: m.info_hash,
+            name: Some(i.name.clone()),
+            trackers: Vec::new(),
+            peers: Vec::new(),
+        };
+        println!("Magnet:        {}", mg.to_uri());
+    }
 
     if list_files && i.multi_file {
         println!("\nFiles:");
@@ -328,15 +438,4 @@ pub(crate) fn human_bytes(n: u64) -> String {
     } else {
         format!("{v:.2} {}", UNITS[u])
     }
-}
-
-fn percent_encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }

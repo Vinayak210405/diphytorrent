@@ -38,6 +38,13 @@ impl Handshake {
         self
     }
 
+    /// Advertise a DHT node (BEP 5): reserved byte 7, bit 0x01. Peers may
+    /// then send a `port` message with their DHT port, and expect ours.
+    pub fn with_dht(mut self) -> Self {
+        self.reserved[7] |= 0x01;
+        self
+    }
+
     pub fn encode(&self) -> [u8; HANDSHAKE_LEN] {
         let mut out = [0u8; HANDSHAKE_LEN];
         out[0] = 19;
@@ -117,6 +124,11 @@ mod tests {
         assert!(h.supports_dht() && h.supports_fast() && h.supports_extensions());
         let e = Handshake::new([0; 20], [0; 20]).with_extensions();
         assert!(e.supports_extensions() && !e.supports_dht());
+        let d = Handshake::new([0; 20], [0; 20])
+            .with_dht()
+            .with_extensions();
+        assert!(d.supports_extensions() && d.supports_dht() && !d.supports_fast());
+        assert_eq!(d.reserved, [0, 0, 0, 0, 0, 0x10, 0, 0x01]);
     }
 
     #[test]

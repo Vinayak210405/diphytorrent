@@ -1,14 +1,19 @@
 //! `diphy download`: download a whole torrent, with live progress.
 //!
 //! The engine gets peers through a channel; this module fills it from the
-//! HTTP trackers (announcing over the default route and forced IPv4) and
-//! re-announces on the tracker's interval, or sooner if peers run low.
+//! trackers (announcing over the default route and forced IPv4, and
+//! re-announcing on the tracker's interval, or sooner if peers run low) and
+//! from the DHT. For a magnet link, the torrent's metadata is fetched from
+//! those peers first and saved as `<info hash>.torrent` next to the data.
 //! Ctrl+C stops cleanly and saves resume data; run the same command again
 //! to continue.
 
 use anyhow::{Context, Result};
-use diphy_core::{Metainfo, PeerId};
-use diphy_engine::{EngineConfig, Phase, Progress, download, listen};
+use diphy_core::{InfoHash, Magnet, Metainfo, PeerId};
+use diphy_engine::{
+    DhtLink, EngineConfig, MetadataConfig, MetadataProgress, Phase, Progress, download,
+    fetch_metadata, listen,
+};
 use diphy_tracker::{
     AnnounceRequest, AnyTracker, DEFAULT_RETRY_DELAYS, Event, TrackerKind, tracker_kind,
 };
@@ -16,11 +21,19 @@ use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::dht::{DhtNodes, default_state_path, lookup_loop};
 use crate::human_bytes;
+
+/// What to download.
+pub enum Source {
+    Torrent(Metainfo),
+    Magnet(Magnet),
+}
 
 pub struct Options {
     pub out_dir: PathBuf,
@@ -33,6 +46,8 @@ pub struct Options {
     pub max_peers: usize,
     pub numwant: u32,
     pub recheck: bool,
+    /// Don't use the DHT (trackers and PEX only).
+    pub no_dht: bool,
     pub verbose: bool,
 }
 
@@ -48,12 +63,14 @@ struct TrackerSlot {
     started_ok: bool,
 }
 
-pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
-    std::fs::create_dir_all(&opts.out_dir)
-        .with_context(|| format!("creating {}", opts.out_dir.display()))?;
-    let info = &m.info;
-    let peer_id = PeerId::generate();
+/// `<out_dir>/<info hash>.torrent`: where a magnet's metadata is kept, so
+/// running the same magnet link again doesn't fetch it again.
+fn metadata_cache(out_dir: &std::path::Path, hash: &InfoHash) -> PathBuf {
+    out_dir.join(format!("{}.torrent", hash.to_hex()))
+}
 
+fn print_torrent(m: &Metainfo) {
+    let info = &m.info;
     println!("Torrent:   {}", info.name);
     println!("Info hash: {}", m.info_hash);
     println!(
@@ -63,6 +80,55 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
         info.num_pieces(),
         human_bytes(info.piece_length)
     );
+}
+
+pub async fn run(source: Source, opts: &Options) -> Result<()> {
+    std::fs::create_dir_all(&opts.out_dir)
+        .with_context(|| format!("creating {}", opts.out_dir.display()))?;
+    let peer_id = PeerId::generate();
+
+    // A magnet link whose metadata we fetched on an earlier run.
+    let source = match source {
+        Source::Magnet(mg) => {
+            let cache = metadata_cache(&opts.out_dir, &mg.info_hash);
+            match std::fs::read(&cache)
+                .ok()
+                .and_then(|d| Metainfo::from_bytes(&d).ok())
+            {
+                Some(m) if m.info_hash == mg.info_hash => {
+                    println!("Metadata:  {} (fetched earlier)", cache.display());
+                    let mut m = m;
+                    let extra: Vec<String> = mg
+                        .trackers
+                        .iter()
+                        .filter(|t| !m.trackers().contains(t))
+                        .cloned()
+                        .collect();
+                    if !extra.is_empty() {
+                        m.announce_list.push(extra);
+                    }
+                    Source::Torrent(m)
+                }
+                _ => Source::Magnet(mg),
+            }
+        }
+        t => t,
+    };
+    let (info_hash, trackers, private, magnet_peers) = match &source {
+        Source::Torrent(m) => {
+            print_torrent(m);
+            (m.info_hash, m.trackers(), m.info.private, Vec::new())
+        }
+        Source::Magnet(mg) => {
+            println!(
+                "Magnet:    {}",
+                mg.name.as_deref().unwrap_or("(no name given)")
+            );
+            println!("Info hash: {}", mg.info_hash);
+            (mg.info_hash, mg.trackers.clone(), false, mg.peers.clone())
+        }
+    };
+    let InfoHash::V1(hash_bytes) = info_hash;
     println!("Saving to: {}", opts.out_dir.display());
 
     // Listen for incoming peers (IPv4 + IPv6). Without this we can still
@@ -83,6 +149,30 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
             (Vec::new(), opts.port)
         }
     };
+
+    // The DHT (never for private torrents: BEP 27).
+    let dht = if opts.no_dht || private {
+        if private {
+            println!("DHT:       off (private torrent: trackers only)");
+        }
+        None
+    } else {
+        match DhtNodes::start(port, default_state_path()).await {
+            Some(d) => {
+                println!(
+                    "DHT:       UDP port {} ({}), {} saved node(s)",
+                    d.port,
+                    d.families(),
+                    d.saved_nodes
+                );
+                Some(Arc::new(d))
+            }
+            None => {
+                eprintln!("warning: can't open a UDP socket; continuing without the DHT");
+                None
+            }
+        }
+    };
     if opts.max_upload_kib > 0 {
         println!("Upload:    limited to {} KiB/s", opts.max_upload_kib);
     }
@@ -91,9 +181,12 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
     }
     println!("Press Ctrl+C to stop; run the same command again to resume.\n");
 
-    let (peer_tx, peer_rx) = mpsc::channel::<SocketAddr>(4096);
+    let (peer_tx, mut peer_rx) = mpsc::channel::<SocketAddr>(4096);
     let (stop_tx, stop_rx) = watch::channel(false);
     let (prog_tx, prog_rx) = watch::channel(Progress::default());
+    for a in magnet_peers {
+        let _ = peer_tx.try_send(a);
+    }
 
     // Ctrl+C: first press stops cleanly, second press exits immediately.
     {
@@ -110,28 +203,128 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
             }
         });
     }
+    if matches!(source, Source::Magnet(_)) {
+        let _ = prog_tx.send(Progress {
+            phase: Phase::FetchingMetadata,
+            ..Progress::default()
+        });
+    }
 
     let printer = tokio::spawn(print_progress(prog_rx.clone(), opts.verbose));
-    let trackers = tokio::spawn(tracker_loop(
-        m.clone(),
+    let trackers_task = tokio::spawn(tracker_loop(
+        info_hash,
+        trackers.clone(),
         peer_id,
         port,
         opts.numwant,
-        peer_tx,
+        peer_tx.clone(),
         prog_rx.clone(),
         stop_rx.clone(),
         opts.verbose,
     ));
+    let dht_found = Arc::new(AtomicU64::new(0));
+    let mut dht_task = dht.as_ref().map(|d| {
+        tokio::spawn(lookup_loop(
+            d.clone(),
+            hash_bytes,
+            Some(port),
+            peer_tx.clone(),
+            prog_rx.clone(),
+            stop_rx.clone(),
+            dht_found.clone(),
+            opts.verbose,
+        ))
+    });
+    let dht_link = dht.as_ref().map(|d| DhtLink {
+        port: d.port,
+        nodes: d.spawn_contact_feed(),
+    });
+
+    // ---- magnet: get the metadata first ----
+    let meta = match source {
+        Source::Torrent(m) => m,
+        Source::Magnet(mg) => {
+            let (mp_tx, mp_rx) = watch::channel(MetadataProgress::default());
+            let mprinter = tokio::spawn(print_metadata_progress(
+                mp_rx,
+                dht.clone(),
+                dht_found.clone(),
+            ));
+            let mcfg = MetadataConfig {
+                listen_port: Some(port),
+                dht_port: dht_link.as_ref().map(|d| d.port),
+                dht_nodes: dht_link.as_ref().map(|d| d.nodes.clone()),
+                ..MetadataConfig::default()
+            };
+            let fetched = fetch_metadata(
+                hash_bytes,
+                peer_id.0,
+                mcfg,
+                &mut peer_rx,
+                stop_rx.clone(),
+                Some(mp_tx),
+            )
+            .await;
+            mprinter.abort();
+            eprintln!();
+            let Some(fetched) = fetched else {
+                let _ = stop_tx.send(true);
+                let _ = trackers_task.await;
+                if let Some(t) = dht_task.take() {
+                    let _ = t.await;
+                }
+                if let Some(d) = &dht {
+                    d.save().await;
+                }
+                printer.abort();
+                println!("\nSTOPPED before the metadata arrived: nothing downloaded yet.");
+                return Ok(());
+            };
+            let m = Metainfo::from_info_bytes(&fetched.info_bytes, mg.trackers.clone()).context(
+                "peer sent metadata that matches the info hash but isn't a valid torrent",
+            )?;
+            let cache = metadata_cache(&opts.out_dir, &m.info_hash);
+            match std::fs::write(&cache, m.to_torrent_bytes()) {
+                Ok(()) => println!(
+                    "Metadata:  received from {}, saved as {}",
+                    fetched.from,
+                    cache.display()
+                ),
+                Err(e) => eprintln!("warning: couldn't save {}: {e}", cache.display()),
+            }
+            print_torrent(&m);
+            if m.info.private {
+                // BEP 27: stop using the DHT for this torrent.
+                if let Some(t) = dht_task.take() {
+                    t.abort();
+                }
+                println!("Private:   yes; DHT and PEX are off for the download");
+            }
+            println!();
+            // The peers that led us here are the best first candidates.
+            let tx = peer_tx.clone();
+            tokio::spawn(async move {
+                for a in fetched.peers {
+                    if tx.send(a).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            m
+        }
+    };
+    drop(peer_tx);
 
     let cfg = EngineConfig {
         max_peers: opts.max_peers.max(1),
         force_recheck: opts.recheck,
         seed: opts.seed,
         max_upload_rate: (opts.max_upload_kib > 0).then(|| opts.max_upload_kib * 1024),
+        dht: dht_link.filter(|_| !meta.info.private),
         ..EngineConfig::default()
     };
     let result = download(
-        m,
+        &meta,
         &opts.out_dir,
         peer_id.0,
         cfg,
@@ -144,7 +337,13 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
 
     // Stop the side tasks; the tracker loop says `stopped` to each tracker.
     let _ = stop_tx.send(true);
-    let _ = trackers.await;
+    let _ = trackers_task.await;
+    if let Some(t) = dht_task.take() {
+        let _ = t.await;
+    }
+    if let Some(d) = &dht {
+        d.save().await;
+    }
     printer.abort();
     let last = prog_rx.borrow().clone();
     eprintln!();
@@ -188,6 +387,13 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
             summary.uploaded as f64 / last.total_bytes.max(1) as f64
         );
     }
+    let via_dht = dht_found.load(Ordering::Relaxed);
+    if via_dht > 0 {
+        println!(
+            "  via DHT:    {via_dht} peer address{} found",
+            if via_dht == 1 { "" } else { "es" }
+        );
+    }
     if summary.pex_learned > 0 {
         let n = summary.pex_learned;
         println!(
@@ -218,8 +424,12 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
     Ok(())
 }
 
+/// `left` to report while we don't know the size yet (magnet link still
+/// fetching metadata): anything non-zero says "leecher".
+const LEFT_UNKNOWN: u64 = 16 * 1024;
+
 fn announce_request(
-    m: &Metainfo,
+    info_hash: InfoHash,
     peer_id: PeerId,
     port: u16,
     numwant: u32,
@@ -227,7 +437,7 @@ fn announce_request(
     event: Option<Event>,
 ) -> AnnounceRequest {
     AnnounceRequest {
-        info_hash: m.info_hash,
+        info_hash,
         peer_id,
         port,
         uploaded: p.uploaded,
@@ -235,7 +445,7 @@ fn announce_request(
         left: if p.total_bytes > 0 {
             p.total_bytes - p.bytes_have
         } else {
-            m.info.total_length()
+            LEFT_UNKNOWN
         },
         event,
         numwant: Some(numwant),
@@ -248,7 +458,8 @@ fn announce_request(
 
 #[allow(clippy::too_many_arguments)]
 async fn tracker_loop(
-    m: Metainfo,
+    info_hash: InfoHash,
+    trackers: Vec<String>,
     peer_id: PeerId,
     port: u16,
     numwant: u32,
@@ -257,8 +468,7 @@ async fn tracker_loop(
     mut stop_rx: watch::Receiver<bool>,
     verbose: bool,
 ) {
-    let mut slots: Vec<TrackerSlot> = m
-        .trackers()
+    let mut slots: Vec<TrackerSlot> = trackers
         .into_iter()
         .filter(|u| tracker_kind(u) != TrackerKind::Unsupported)
         .flat_map(|url| {
@@ -274,10 +484,8 @@ async fn tracker_loop(
             })
         })
         .collect();
-    if slots.is_empty() {
-        eprintln!(
-            "warning: no HTTP, HTTPS or UDP trackers in this torrent (DHT isn't built yet); add one with --tracker"
-        );
+    if slots.is_empty() && verbose {
+        eprintln!("note: no HTTP, HTTPS or UDP trackers; finding peers through the DHT and PEX");
     }
     // Wait until existing data has been checked: until then we don't know
     // how much is `left`, and a seed must not announce itself as a leecher.
@@ -299,15 +507,13 @@ async fn tracker_loop(
     }
     // `completed` is only for a download that finished during this run; a
     // seed that started complete never sends it (trackers count it as a
-    // finished download).
-    let started_complete = {
-        let p = prog_rx.borrow();
-        p.total_bytes > 0 && p.bytes_have == p.total_bytes
-    };
-    let mut completed_sent = started_complete;
+    // finished download). The engine reports which it is once it has
+    // checked the data (for a magnet link, after the metadata arrived).
+    let mut completed_sent = false;
 
     loop {
         let p = prog_rx.borrow().clone();
+        completed_sent |= p.started_complete;
         let now = Instant::now();
         let low_on_peers = p.peers_v4 + p.peers_v6 < 10;
         let finished = matches!(p.phase, Phase::Complete | Phase::Seeding);
@@ -334,7 +540,7 @@ async fn tracker_loop(
             } else {
                 None
             };
-            let mut req = announce_request(&m, peer_id, port, numwant, &p, event);
+            let mut req = announce_request(info_hash, peer_id, port, numwant, &p, event);
             req.tracker_id = slot.tracker_id.clone();
             let url = slot.url.clone();
             calls.spawn(async move {
@@ -401,13 +607,16 @@ async fn tracker_loop(
     // download can complete between two loop iterations), send `completed`
     // first, then `stopped`.
     let p = prog_rx.borrow().clone();
-    let report_completed = matches!(p.phase, Phase::Complete | Phase::Seeding) && !completed_sent;
+    let report_completed = matches!(p.phase, Phase::Complete | Phase::Seeding)
+        && !completed_sent
+        && !p.started_complete;
     let mut byes = tokio::task::JoinSet::new();
     for slot in slots.into_iter().filter(|s| s.started_ok) {
         let Some(client) = slot.client else { continue };
-        let mut done_req = announce_request(&m, peer_id, port, 0, &p, Some(Event::Completed));
+        let mut done_req =
+            announce_request(info_hash, peer_id, port, 0, &p, Some(Event::Completed));
         done_req.tracker_id = slot.tracker_id.clone();
-        let mut stop_req = announce_request(&m, peer_id, port, 0, &p, Some(Event::Stopped));
+        let mut stop_req = announce_request(info_hash, peer_id, port, 0, &p, Some(Event::Stopped));
         stop_req.tracker_id = slot.tracker_id;
         byes.spawn(async move {
             let t = Duration::from_secs(5);
@@ -427,7 +636,8 @@ async fn print_progress(mut rx: watch::Receiver<Progress>, verbose: bool) {
     while rx.changed().await.is_ok() {
         let p = rx.borrow().clone();
         let line = match p.phase {
-            Phase::Starting => continue,
+            // (Metadata progress has its own printer.)
+            Phase::Starting | Phase::FetchingMetadata => continue,
             Phase::Checking { done, total } => {
                 format!("Checking existing data: {done}/{total} pieces")
             }
@@ -480,6 +690,60 @@ async fn print_progress(mut rx: watch::Receiver<Progress>, verbose: bool) {
             let _ = err.flush();
         } else if last_line.elapsed() >= Duration::from_secs(5) {
             // Logs and pipes: a line every few seconds instead of \r updates.
+            let _ = writeln!(err, "{line}");
+            last_line = Instant::now();
+        }
+    }
+}
+
+/// One status line while a magnet link's metadata is being fetched.
+async fn print_metadata_progress(
+    mut rx: watch::Receiver<MetadataProgress>,
+    dht: Option<Arc<DhtNodes>>,
+    dht_found: Arc<AtomicU64>,
+) {
+    let interactive = std::io::stderr().is_terminal();
+    let started = Instant::now();
+    let mut last_line = Instant::now() - Duration::from_secs(60);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            r = rx.changed() => if r.is_err() { return },
+            _ = tick.tick() => {}
+        }
+        let p = rx.borrow().clone();
+        let nodes = match &dht {
+            Some(d) => {
+                let (v4, v6) = d.node_counts().await;
+                format!(
+                    " | DHT {} nodes, {} peers",
+                    v4 + v6,
+                    dht_found.load(Ordering::Relaxed)
+                )
+            }
+            None => String::new(),
+        };
+        let line = format!(
+            "Fetching metadata ({}s): {} peers known, {} tried, {} connected, {} without it{}{}",
+            started.elapsed().as_secs(),
+            p.known_peers,
+            p.attempts,
+            p.connected,
+            p.without_metadata,
+            if p.bad_metadata > 0 {
+                format!(", {} bad", p.bad_metadata)
+            } else {
+                String::new()
+            },
+            nodes
+        );
+        let mut err = std::io::stderr().lock();
+        if interactive {
+            let width = terminal_width().saturating_sub(1).max(20);
+            let shown: String = line.chars().take(width).collect();
+            let _ = write!(err, "\r{shown:<width$}");
+            let _ = err.flush();
+        } else if last_line.elapsed() >= Duration::from_secs(5) {
             let _ = writeln!(err, "{line}");
             last_line = Instant::now();
         }
