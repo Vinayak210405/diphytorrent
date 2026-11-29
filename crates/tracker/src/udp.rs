@@ -113,8 +113,41 @@ pub fn announce_request(conn_id: u64, tid: u32, req: &AnnounceRequest, url_data:
     b
 }
 
+/// Is this a NAT64 address (an IPv4 host reached through an IPv6-only
+/// network's translator)? Well-known prefixes from RFC 6052 / RFC 8215.
+pub fn is_nat64(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0])
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 0x1)
+        }
+        IpAddr::V4(_) => false,
+    }
+}
+
+/// Do these bytes look like 18-byte IPv6 peer entries? Real peers' IPv6
+/// addresses are global unicast (2000::/3). IPv4 entries misread as IPv6
+/// produce mostly addresses outside that range.
+fn plausible_ipv6_entries(body: &[u8]) -> bool {
+    if body.len() % 18 != 0 {
+        return false;
+    }
+    let n = body.len() / 18;
+    let global = body
+        .chunks_exact(18)
+        .filter(|c| c[0] & 0xE0 == 0x20)
+        .count();
+    n == 0 || global * 2 >= n
+}
+
 /// Peers come as 6-byte IPv4 entries, or 18-byte IPv6 entries when the
-/// announce was sent over IPv6.
+/// announce reached the tracker over IPv6.
+///
+/// `ipv6` is what we *expect*. It can be wrong: on IPv6-only networks with
+/// NAT64 (e.g. some mobile carriers) an IPv4-only tracker gets a synthesized
+/// IPv6 address, sees an IPv4 request, and answers with IPv4 entries. So if
+/// the data doesn't look like IPv6 but fits IPv4, it's read as IPv4.
 pub fn parse_announce_reply(b: &[u8], tid: u32, ipv6: bool) -> Reply<AnnounceResponse> {
     if let Some(e) = error_reply(b, tid) {
         return e;
@@ -125,8 +158,9 @@ pub fn parse_announce_reply(b: &[u8], tid: u32, ipv6: bool) -> Reply<AnnounceRes
     let interval = u32_at(b, 8).max(60);
     let leechers = u32_at(b, 12);
     let seeders = u32_at(b, 16);
-    let entry = if ipv6 { 18 } else { 6 };
     let body = &b[20..];
+    let ipv6 = ipv6 && (plausible_ipv6_entries(body) || body.len() % 6 != 0);
+    let entry = if ipv6 { 18 } else { 6 };
     let mut peers = Vec::new();
     let mut skipped = 0;
     // A truncated last entry is ignored rather than failing the whole reply.
@@ -253,7 +287,7 @@ impl UdpTracker {
         // Try at most one address per family, in the resolver's order.
         let mut tried_v4 = false;
         let mut tried_v6 = false;
-        let mut last = None;
+        let mut errors: Vec<(SocketAddr, TrackerError)> = Vec::new();
         for addr in addrs {
             let fam_tried = if addr.is_ipv4() {
                 &mut tried_v4
@@ -267,10 +301,39 @@ impl UdpTracker {
             match self.announce_to(addr, req, &extra).await {
                 Ok(r) => return Ok(r),
                 Err(e @ TrackerError::Failure(_)) => return Err(e),
-                Err(e) => last = Some(e),
+                Err(e) => errors.push((addr, e)),
             }
         }
-        Err(last.expect("at least one address was tried"))
+        // One address: its error as is. Several: say what happened on each,
+        // so e.g. "IPv4 timed out" isn't hidden behind "IPv6 unreachable".
+        if errors.len() == 1 {
+            return Err(errors.pop().expect("one error").1);
+        }
+        let all_timeouts = errors
+            .iter()
+            .all(|(_, e)| matches!(e, TrackerError::Timeout(_)));
+        let detail: Vec<String> = errors
+            .iter()
+            .map(|(a, e)| {
+                let fam = if a.is_ipv4() { "IPv4" } else { "IPv6" };
+                format!("{fam} {a}: {e}")
+            })
+            .collect();
+        if all_timeouts {
+            let secs = errors
+                .iter()
+                .map(|(_, e)| {
+                    if let TrackerError::Timeout(s) = e {
+                        *s
+                    } else {
+                        0
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+            return Err(TrackerError::Timeout(secs));
+        }
+        Err(TrackerError::Connect(detail.join("; ")))
     }
 
     async fn announce_to(
@@ -315,7 +378,7 @@ impl UdpTracker {
             let tid = random_u32();
             send(&sock, &announce_request(conn_id, tid, req, extra)).await?;
             match recv_reply(&sock, wait, |b| {
-                parse_announce_reply(b, tid, addr.is_ipv6())
+                parse_announce_reply(b, tid, addr.is_ipv6() && !is_nat64(addr.ip()))
             })
             .await?
             {
@@ -473,6 +536,81 @@ mod tests {
         assert_eq!(r.interval, Duration::from_secs(1800));
         assert_eq!(r.skipped_peers, 1);
         assert_eq!(parse_announce_reply(&b, 6, false), Reply::Ignore);
+    }
+
+    #[test]
+    fn ipv4_entries_sent_to_an_ipv6_announce_are_detected() {
+        // Seen live: an IPv4-only tracker reached through NAT64 answered an
+        // "IPv6" announce with 48 IPv4 entries (288 bytes, also a multiple
+        // of 18), which parsed as 16 nonsense IPv6 addresses.
+        let mut b = reply_header(5);
+        for i in 0..48u8 {
+            b.extend_from_slice(&[67, 21, 76, 59, 0xDE, i]);
+        }
+        let Reply::Ok(r) = parse_announce_reply(&b, 5, true) else {
+            panic!()
+        };
+        assert_eq!(r.peers.len(), 48);
+        assert!(
+            r.peers
+                .iter()
+                .all(|p| p.ip() == IpAddr::V4(Ipv4Addr::new(67, 21, 76, 59)))
+        );
+        // Not a multiple of 18 at all: clearly IPv4.
+        let mut b = reply_header(5);
+        b.extend_from_slice(&[1, 2, 3, 4, 0x1A, 0xE1]);
+        let Reply::Ok(r) = parse_announce_reply(&b, 5, true) else {
+            panic!()
+        };
+        assert_eq!(r.peers, vec!["1.2.3.4:6881".parse().unwrap()]);
+    }
+
+    /// The exact peer bytes opentrackr sent over a NAT64 mobile network
+    /// (rebuilt from the 16 bogus IPv6 addresses they were misread as).
+    const LIVE_NAT64_REPLY_PEERS: &str = "b966da6977acdde35a174e68debf97174e2e314298124e5d3142ad4a4e77314c2ae24e603ad690164e2443154c3acd6d43154c3bd2cf43154c3bdec243154c3bf14f43154c3cd63d43154c3dd3b643154c3df64043154c3ecbeb43154c3eeadc43154c3eee506adbb2cf16f972df348c4e5072df8ed14e7272e10b6c4e22755519dc4e6b935aae23c8d5924749153b86924748bbe54a92474899ede39246e2d7daab9246e2c6b7815ee4d1b64e6a5d6884bbc8d55bb4a63215565aa9337141f158f4b3102b675866fa75c8d5564c712dcd8452e59b44afc8524192b27c324fc44cb1c8d54842605f1ae147ae7e7dcf942f488c9fe7102d85c153cb6c05c44094c8c7d8c5cf31c8d5d598b098d0f5d4662731e934d1c8ef02c880c3d27d11c8d6";
+
+    #[test]
+    fn live_nat64_reply_parses_as_48_ipv4_peers() {
+        let body: Vec<u8> = (0..LIVE_NAT64_REPLY_PEERS.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&LIVE_NAT64_REPLY_PEERS[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(body.len(), 288);
+        let mut b = reply_header(5);
+        b.extend_from_slice(&body);
+        let Reply::Ok(r) = parse_announce_reply(&b, 5, true) else {
+            panic!()
+        };
+        assert!(r.peers.iter().all(|p| p.is_ipv4()), "{:?}", &r.peers[..3]);
+        assert!(r.peers.len() >= 40, "{} peers", r.peers.len());
+        assert!(r.peers.contains(&"67.21.76.59:57026".parse().unwrap()));
+    }
+
+    #[test]
+    fn genuine_ipv6_entries_stay_ipv6() {
+        let mut b = reply_header(5);
+        for i in 0..3u8 {
+            let mut e = [0u8; 18];
+            e[..2].copy_from_slice(&[0x2a, 0x01]);
+            e[15] = i + 1;
+            e[16] = 0x1A;
+            e[17] = 0xE1;
+            b.extend_from_slice(&e);
+        }
+        let Reply::Ok(r) = parse_announce_reply(&b, 5, true) else {
+            panic!()
+        };
+        assert_eq!(r.peers.len(), 3);
+        assert!(r.peers.iter().all(|p| p.is_ipv6()));
+    }
+
+    #[test]
+    fn nat64_prefixes() {
+        assert!(is_nat64("64:ff9b::c0a8:101".parse().unwrap()));
+        assert!(is_nat64("64:ff9b:1::1".parse().unwrap()));
+        assert!(!is_nat64("2a01::1".parse().unwrap()));
+        assert!(!is_nat64("64:ff9b:2::1".parse().unwrap()));
+        assert!(!is_nat64("1.2.3.4".parse().unwrap()));
     }
 
     #[test]
