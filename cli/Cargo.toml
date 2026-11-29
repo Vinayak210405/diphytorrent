@@ -17,6 +17,7 @@ diphy-tracker.workspace = true
 diphy-peer.workspace = true
 diphy-engine.workspace = true
 diphy-dht.workspace = true
+diphy-client.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 terminal_size = "0.4"
