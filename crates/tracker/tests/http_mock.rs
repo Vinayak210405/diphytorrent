@@ -309,3 +309,16 @@ async fn passkey_url_preserved() {
     assert_eq!(query_param(&heads[0], "passkey"), Some("s3cr3t"));
     assert!(query_param(&heads[0], "info_hash").is_some());
 }
+
+#[tokio::test]
+async fn forced_ipv4_local_address() {
+    let resp = http("200 OK", b"d8:intervali60e5:peers0:e");
+    let (base, seen) = serve(Arc::new(move |_| Some(resp.clone()))).await;
+    let client = HttpTracker::new(HttpTrackerConfig {
+        local_address: Some(std::net::Ipv4Addr::UNSPECIFIED.into()),
+        ..HttpTrackerConfig::default()
+    })
+    .unwrap();
+    client.announce(&base, &request()).await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}

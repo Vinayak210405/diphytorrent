@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bencode", "crates/core", "crates/tracker", "cli"]
+members = ["crates/bencode", "crates/core", "crates/tracker", "crates/peer", "cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,12 +13,13 @@ repository = "https://github.com/Vinayak210405/diphytorrent"
 bencode = { path = "crates/bencode", package = "diphy-bencode" }
 diphy-core = { path = "crates/core" }
 diphy-tracker = { path = "crates/tracker" }
+diphy-peer = { path = "crates/peer" }
 sha1 = "0.10"
 thiserror = "2"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
 # TLS: rustls with the `ring` backend. reqwest's default backend (aws-lc-rs)
 # can need CMake + NASM to build on Windows; ring only needs the MSVC tools.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }

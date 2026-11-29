@@ -225,6 +225,7 @@ dependencies = [
  "anyhow",
  "clap",
  "diphy-core",
+ "diphy-peer",
  "diphy-tracker",
  "tokio",
 ]
@@ -237,6 +238,16 @@ dependencies = [
  "getrandom 0.3.4",
  "sha1",
  "thiserror",
+]
+
+[[package]]
+name = "diphy-peer"
+version = "0.1.0"
+dependencies = [
+ "diphy-core",
+ "sha1",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
