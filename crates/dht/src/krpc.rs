@@ -26,8 +26,10 @@ use crate::id::NodeId;
 
 /// Our client id in the `v` field: two letters + two version bytes.
 pub const CLIENT_VERSION: &[u8; 4] = b"DP\x00\x01";
-/// Most nodes we take from one `nodes`/`nodes6` field (normal is 8).
-pub const MAX_NODES_PER_REPLY: usize = 32;
+/// Most nodes we take from one `nodes`/`nodes6` field. Honest nodes send
+/// 8; a hostile one sending many fake "closer" nodes delays lookups by one
+/// timeout per fake, so don't take many more.
+pub const MAX_NODES_PER_REPLY: usize = 16;
 /// Most peers we take from one `values` list.
 pub const MAX_VALUES_PER_REPLY: usize = 200;
 const MAX_TID_LEN: usize = 32;

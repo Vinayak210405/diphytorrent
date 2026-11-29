@@ -394,15 +394,21 @@ fn real_again(r: &Raw) -> Vec<u8> {
 }
 
 /// A node that answers every query with 32 made-up nodes "very close" to
-/// the target, at addresses where nobody listens, plus fake peers.
+/// the target (we only take 16), at addresses where nobody answers, plus
+/// fake peers.
 async fn liar() -> SocketAddr {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = sock.local_addr().unwrap();
-    let mut dead = Vec::new();
+    // The fake nodes point at sockets that stay open but never answer. (A
+    // closed port could be reused by a DHT node of another test running in
+    // parallel, which would answer and lead lookups into that network.)
+    let mut holes = Vec::new();
     for _ in 0..32 {
-        dead.push(dead_port().await);
+        holes.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     }
+    let dead: Vec<SocketAddr> = holes.iter().map(|s| s.local_addr().unwrap()).collect();
     tokio::spawn(async move {
+        let _holes = holes;
         let id = NodeId::random();
         let mut buf = [0u8; 4096];
         while let Ok((n, from)) = sock.recv_from(&mut buf).await {
@@ -465,7 +471,11 @@ async fn liars_slow_lookups_down_but_dont_break_them() {
         }
     }
     assert!(found, "real peer not found past the liars");
-    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
     // None of the made-up nodes made it into the table (they never answered).
     let s = d.stats().await;
     assert!(s.nodes <= 25 + 3, "{s:?}");
