@@ -146,6 +146,9 @@ impl HttpTracker {
     }
 
     fn map_err(&self, e: reqwest::Error) -> TrackerError {
+        // Drop the URL from messages: it is long, and on private trackers it
+        // contains a passkey that shouldn't end up in logs.
+        let e = e.without_url();
         // Check `is_connect` first: a connect *timeout* is both, and should
         // be reported as a connection problem. (On Windows a closed port is
         // retried for ~2 s instead of refused instantly, so this case is

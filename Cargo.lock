@@ -271,6 +271,7 @@ version = "0.1.0"
 dependencies = [
  "diphy-bencode",
  "diphy-core",
+ "getrandom 0.3.4",
  "reqwest",
  "rustls",
  "thiserror",

@@ -398,3 +398,23 @@ fn transient_classification() {
     assert!(!TrackerError::Failure("unregistered torrent".into()).is_transient());
     assert!(!TrackerError::BadResponse("x".into()).is_transient());
 }
+
+#[tokio::test]
+async fn errors_do_not_leak_the_announce_url() {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let err = client(10_000)
+        .announce(
+            &format!("http://127.0.0.1:{port}/announce?passkey=TOPSECRET"),
+            &request(),
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("TOPSECRET") && !msg.contains("info_hash"),
+        "{msg}"
+    );
+}

@@ -28,7 +28,7 @@ enum Command {
         #[arg(long)]
         files: bool,
     },
-    /// Ask the torrent's trackers for peers (HTTP/HTTPS trackers only, for now).
+    /// Ask the torrent's trackers (HTTP, HTTPS, UDP) for peers.
     Peers {
         /// Path to the .torrent file
         torrent: PathBuf,
@@ -47,6 +47,9 @@ enum Command {
         /// Seconds to wait for each tracker
         #[arg(long, default_value_t = 20)]
         timeout: u64,
+        /// Extra tracker URL to use (http, https or udp); can be repeated
+        #[arg(long = "tracker", value_name = "URL")]
+        trackers: Vec<String>,
         /// Print the full announce URL and extra details
         #[arg(short, long)]
         verbose: bool,
@@ -76,6 +79,9 @@ enum Command {
         /// Upload limit in KiB/s (0 = unlimited)
         #[arg(long, default_value_t = 0)]
         max_upload: u64,
+        /// Extra tracker URL to use (http, https or udp); can be repeated
+        #[arg(long = "tracker", value_name = "URL")]
+        trackers: Vec<String>,
         /// Log tracker results and peer statistics
         #[arg(short, long)]
         verbose: bool,
@@ -96,6 +102,9 @@ enum Command {
         /// Maximum simultaneous peer connections
         #[arg(long, default_value_t = 50)]
         max_peers: usize,
+        /// Extra tracker URL to use (http, https or udp); can be repeated
+        #[arg(long = "tracker", value_name = "URL")]
+        trackers: Vec<String>,
         /// Log tracker results and peer statistics
         #[arg(short, long)]
         verbose: bool,
@@ -119,6 +128,9 @@ enum Command {
         /// Save the verified piece to this file
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Extra tracker URL to use (http, https or udp); can be repeated
+        #[arg(long = "tracker", value_name = "URL")]
+        trackers: Vec<String>,
         /// Show every peer attempt
         #[arg(short, long)]
         verbose: bool,
@@ -136,8 +148,9 @@ fn main() -> Result<()> {
             limit,
             timeout,
             verbose,
+            trackers,
         } => {
-            let m = load(&torrent)?;
+            let m = with_trackers(load(&torrent)?, trackers);
             let opts = peers::Options {
                 all,
                 port,
@@ -158,8 +171,9 @@ fn main() -> Result<()> {
             seed,
             max_upload,
             verbose,
+            trackers,
         } => {
-            let m = load(&torrent)?;
+            let m = with_trackers(load(&torrent)?, trackers);
             let opts = download::Options {
                 out_dir,
                 port,
@@ -179,8 +193,9 @@ fn main() -> Result<()> {
             max_upload,
             max_peers,
             verbose,
+            trackers,
         } => {
-            let m = load(&torrent)?;
+            let m = with_trackers(load(&torrent)?, trackers);
             let opts = download::Options {
                 out_dir,
                 port,
@@ -201,8 +216,9 @@ fn main() -> Result<()> {
             timeout,
             out,
             verbose,
+            trackers,
         } => {
-            let m = load(&torrent)?;
+            let m = with_trackers(load(&torrent)?, trackers);
             let opts = connect::Options {
                 piece,
                 numwant,
@@ -221,6 +237,19 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
         .context("starting async runtime")
+}
+
+/// Add trackers given on the command line as one extra tier.
+fn with_trackers(mut m: Metainfo, extra: Vec<String>) -> Metainfo {
+    let extra: Vec<String> = extra
+        .into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !extra.is_empty() {
+        m.announce_list.push(extra);
+    }
+    m
 }
 
 fn load(path: &Path) -> Result<Metainfo> {
