@@ -57,6 +57,9 @@ enum Command {
         /// Which piece to fetch
         #[arg(long, default_value_t = 0)]
         piece: u32,
+        /// How many peers to ask each tracker for
+        #[arg(long, default_value_t = 50)]
+        numwant: u32,
         /// Peers to try at the same time
         #[arg(long, default_value_t = 30)]
         concurrency: usize,
@@ -98,6 +101,7 @@ fn main() -> Result<()> {
         Command::Connect {
             torrent,
             piece,
+            numwant,
             concurrency,
             timeout,
             out,
@@ -106,6 +110,7 @@ fn main() -> Result<()> {
             let m = load(&torrent)?;
             let opts = connect::Options {
                 piece,
+                numwant,
                 concurrency,
                 timeout_secs: timeout,
                 out,

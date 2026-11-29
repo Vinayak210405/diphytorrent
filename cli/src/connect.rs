@@ -32,6 +32,7 @@ use crate::human_bytes;
 
 pub struct Options {
     pub piece: u32,
+    pub numwant: u32,
     pub concurrency: usize,
     pub timeout_secs: u64,
     pub out: Option<PathBuf>,
@@ -115,7 +116,7 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
         downloaded: 0,
         left: info.total_length(),
         event: Some(Event::Started),
-        numwant: Some(200),
+        numwant: Some(opts.numwant),
         key: Some(u32::from_be_bytes(
             peer_id.0[16..20].try_into().expect("4 bytes"),
         )),
