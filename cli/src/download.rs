@@ -10,11 +10,10 @@ use anyhow::{Context, Result};
 use diphy_core::{Metainfo, PeerId};
 use diphy_engine::{EngineConfig, Phase, Progress, download, listen};
 use diphy_tracker::{
-    AnnounceRequest, DEFAULT_RETRY_DELAYS, Event, HttpTracker, HttpTrackerConfig, TrackerKind,
-    tracker_kind,
+    AnnounceRequest, AnyTracker, DEFAULT_RETRY_DELAYS, Event, TrackerKind, tracker_kind,
 };
 use std::io::{IsTerminal, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,7 +40,7 @@ pub struct Options {
 struct TrackerSlot {
     url: String,
     force_v4: bool,
-    client: Option<Arc<HttpTracker>>,
+    client: Option<Arc<AnyTracker>>,
     next: Instant,
     min_interval: Duration,
     last: Option<Instant>,
@@ -254,19 +253,12 @@ async fn tracker_loop(
     let mut slots: Vec<TrackerSlot> = m
         .trackers()
         .into_iter()
-        .filter(|u| tracker_kind(u) == TrackerKind::Http)
+        .filter(|u| tracker_kind(u) != TrackerKind::Unsupported)
         .flat_map(|url| {
             [false, true].map(|force_v4| TrackerSlot {
                 url: url.clone(),
                 force_v4,
-                client: HttpTracker::new(HttpTrackerConfig {
-                    connect_timeout: Duration::from_secs(10),
-                    request_timeout: Duration::from_secs(15),
-                    local_address: force_v4.then_some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-                    ..HttpTrackerConfig::default()
-                })
-                .ok()
-                .map(Arc::new),
+                client: AnyTracker::new(force_v4).ok().map(Arc::new),
                 next: Instant::now(),
                 min_interval: Duration::from_secs(60),
                 last: None,
@@ -277,7 +269,7 @@ async fn tracker_loop(
         .collect();
     if slots.is_empty() {
         eprintln!(
-            "warning: no HTTP/HTTPS trackers in this torrent (UDP trackers and DHT aren't built yet)"
+            "warning: no HTTP, HTTPS or UDP trackers in this torrent (DHT isn't built yet); add one with --tracker"
         );
     }
     // Wait until existing data has been checked: until then we don't know

@@ -5,7 +5,7 @@ pub enum TrackerError {
     #[error("invalid tracker URL {url:?}: {reason}")]
     InvalidUrl { url: String, reason: String },
 
-    #[error("unsupported tracker scheme in {0:?} (only http:// and https:// for now)")]
+    #[error("unsupported tracker scheme in {0:?} (supported: http, https, udp)")]
     UnsupportedScheme(String),
 
     #[error("request timed out after {0} s")]

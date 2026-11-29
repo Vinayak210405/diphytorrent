@@ -3,8 +3,8 @@
 use anyhow::{Result, bail};
 use diphy_core::{Metainfo, PeerId};
 use diphy_tracker::{
-    AnnounceRequest, DEFAULT_RETRY_DELAYS, Event, HttpTracker, HttpTrackerConfig, TrackerKind,
-    build_announce_url, tracker_kind,
+    AnnounceRequest, AnyTracker, DEFAULT_RETRY_DELAYS, Event, HttpTracker, HttpTrackerConfig,
+    TrackerKind, UdpTracker, UdpTrackerConfig, build_announce_url, tracker_kind,
 };
 use std::time::{Duration, Instant};
 
@@ -26,11 +26,14 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
     let peer_id = PeerId::generate();
     let key = u32::from_be_bytes(peer_id.0[16..20].try_into().expect("4 bytes"));
     let timeout = Duration::from_secs(opts.timeout_secs.max(1));
-    let client = HttpTracker::new(HttpTrackerConfig {
-        connect_timeout: timeout.min(Duration::from_secs(10)),
-        request_timeout: timeout,
-        ..HttpTrackerConfig::default()
-    })?;
+    let client = AnyTracker::from_parts(
+        HttpTracker::new(HttpTrackerConfig {
+            connect_timeout: timeout.min(Duration::from_secs(10)),
+            request_timeout: timeout,
+            ..HttpTrackerConfig::default()
+        })?,
+        UdpTracker::new(UdpTrackerConfig::default()),
+    );
 
     let started = AnnounceRequest {
         info_hash: m.info_hash,
@@ -56,20 +59,13 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
 
     for (i, url) in trackers.iter().enumerate() {
         println!("[{}/{total}] {url}", i + 1);
-        match tracker_kind(url) {
-            TrackerKind::Udp => {
-                println!("  skipped: UDP trackers (BEP 15) come in a later PR\n");
-                failures.push(format!("{url}: UDP not supported yet"));
-                continue;
-            }
-            TrackerKind::Unsupported => {
-                println!("  skipped: unsupported tracker type\n");
-                failures.push(format!("{url}: unsupported scheme"));
-                continue;
-            }
-            TrackerKind::Http => {}
+        let kind = tracker_kind(url);
+        if kind == TrackerKind::Unsupported {
+            println!("  skipped: unsupported tracker type (supported: http, https, udp)\n");
+            failures.push(format!("{url}: unsupported scheme"));
+            continue;
         }
-        if opts.verbose {
+        if opts.verbose && kind == TrackerKind::Http {
             if let Ok(full) = build_announce_url(url, &started) {
                 println!("  GET {full}");
             }

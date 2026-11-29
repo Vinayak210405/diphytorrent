@@ -2,7 +2,7 @@
 
 Our own BitTorrent engine, written in Rust, aiming for a µTorrent-style desktop client.
 
-**Status:** downloads and seeds whole torrents (v1) on HTTP/HTTPS-tracker swarms over IPv4 and IPv6, with SHA-1 verification, resume, tit-for-tat uploading, and protection against peers sending bad data.
+**Status:** downloads and seeds whole torrents (v1) on HTTP, HTTPS and UDP tracker swarms over IPv4 and IPv6, with SHA-1 verification, resume, tit-for-tat uploading, and protection against peers sending bad data.
 
 ## Layout
 
@@ -10,7 +10,7 @@ Our own BitTorrent engine, written in Rust, aiming for a µTorrent-style desktop
 crates/
   bencode/   strict bencode decoder/encoder + raw-span lookup for info hashes
   core/      engine core: metainfo parsing, InfoHash, PeerId
-  tracker/   tracker announces (HTTP/HTTPS; UDP later)
+  tracker/   tracker announces: HTTP/HTTPS and UDP (BEP 15)
   peer/      peer wire protocol: handshake, messages, bitfield, piece download
   engine/    engine: piece picker, storage, resume, choker, listener, swarm
 cli/         `diphy` command-line client
@@ -29,6 +29,7 @@ cargo run -p diphy-cli -- download path\to\file.torrent -o D:\Downloads
 cargo run -p diphy-cli -- download path\to\file.torrent -o D:\Downloads --verbose --recheck
 cargo run -p diphy-cli -- download path\to\file.torrent -o D:\Downloads --seed --max-upload 512
 cargo run -p diphy-cli -- seed path\to\file.torrent -o D:\Downloads --port 6881
+cargo run -p diphy-cli -- download path\to\file.torrent --tracker udp://tracker.opentrackr.org:1337/announce
 cargo run -p diphy-cli -- connect path\to\file.torrent
 cargo run -p diphy-cli -- connect path\to\file.torrent --piece 100 --verbose --out piece.bin
 ```
@@ -43,7 +44,7 @@ Check the printed info hash against qBittorrent (torrent Properties → General 
 4. ~~Piece manager: rarest-first, endgame, SHA-1 verification, file mapping~~
 5. ~~Storage: pre-allocation, resume data~~
 5b. ~~Uploading/seeding (unchoking peers, serving requests)~~
-6. UDP trackers (BEP 15)
+6. ~~UDP trackers (BEP 15)~~
 7. Magnet links (BEP 9) + DHT (BEP 5) + PEX (BEP 11)
 8. µTP (BEP 29)
 9. Tauri desktop app + web UI
@@ -62,6 +63,8 @@ Check the printed info hash against qBittorrent (torrent Properties → General 
 - **Bad data:** a piece sent entirely by one peer that fails SHA-1 gets that peer banned and its other blocks discarded. If several peers contributed, they go on *parole* and must each complete pieces alone, so the guilty one is found without banning innocent peers.
 - **Uploading uses tit-for-tat.** Every 10 s the choker unchokes the interested peers that are best for us (fastest to us while downloading, fastest from us while seeding), plus one optimistic slot that rotates every 30 s. Requests are validated (range, size, pieces we have), capped per peer, and served from disk within an optional upload limit.
 - **Incoming connections on IPv4 and IPv6** through two explicit sockets (the IPv6 one is IPv6-only), so behaviour is the same on Windows and Linux. We read the peer's handshake before sending ours, and allow one connection per peer id.
+- **UDP trackers (BEP 15)** with random transaction ids (stray replies ignored), cached connection ids, retransmits with growing timeouts, tracker error messages, IPv4/IPv6 peer formats, and BEP 41 URL data so passkey URLs work. `--tracker URL` adds extra trackers to any torrent.
+- **Errors never include the announce URL**, so private-tracker passkeys don't end up in logs.
 - **Honest announces.** The real listening port and upload total are reported; a seed that started complete never sends `completed`.
 - **Resume data is only saved after a flush**, so it never claims a piece that isn't on disk. It's written to a temp file and renamed into place.
 - **File names are made safe on every OS** (`CON`, `aux.txt`, `:`, `?`, trailing dots...), so a torrent made on Linux downloads fine on Windows.

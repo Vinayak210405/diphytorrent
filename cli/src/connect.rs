@@ -17,11 +17,11 @@ use diphy_peer::{
     download_piece,
 };
 use diphy_tracker::{
-    AnnounceRequest, DEFAULT_RETRY_DELAYS, Event, HttpTracker, HttpTrackerConfig, TrackerError,
-    TrackerKind, tracker_kind,
+    AnnounceRequest, AnyTracker, DEFAULT_RETRY_DELAYS, Event, TrackerError, TrackerKind,
+    tracker_kind,
 };
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -98,13 +98,15 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
         hash: info.pieces[opts.piece as usize],
         num_pieces: info.num_pieces() as u32,
     };
-    let http_trackers: Vec<String> = m
+    let trackers_list: Vec<String> = m
         .trackers()
         .into_iter()
-        .filter(|u| tracker_kind(u) == TrackerKind::Http)
+        .filter(|u| tracker_kind(u) != TrackerKind::Unsupported)
         .collect();
-    if http_trackers.is_empty() {
-        bail!("this torrent has no HTTP/HTTPS trackers (UDP trackers and DHT aren't built yet)");
+    if trackers_list.is_empty() {
+        bail!(
+            "this torrent has no HTTP, HTTPS or UDP trackers (DHT isn't built yet); add one with --tracker"
+        );
     }
 
     let peer_id = PeerId::generate();
@@ -144,7 +146,7 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
         let request = request.clone();
         tokio::spawn(async move {
             let mut set = JoinSet::new();
-            for url in http_trackers {
+            for url in trackers_list {
                 for force_v4 in [false, true] {
                     let url = url.clone();
                     let request = request.clone();
@@ -385,13 +387,8 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
     result
 }
 
-fn tracker_client(force_v4: bool) -> Result<HttpTracker, diphy_tracker::TrackerError> {
-    HttpTracker::new(HttpTrackerConfig {
-        connect_timeout: Duration::from_secs(10),
-        request_timeout: Duration::from_secs(15),
-        local_address: force_v4.then_some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-        ..HttpTrackerConfig::default()
-    })
+fn tracker_client(force_v4: bool) -> Result<AnyTracker, diphy_tracker::TrackerError> {
+    AnyTracker::new(force_v4)
 }
 
 async fn attempt(
