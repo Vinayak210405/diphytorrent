@@ -12,7 +12,7 @@ use bencode::Value;
 use diphy_peer::Bitfield;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const VERSION: i64 = 1;
@@ -92,9 +92,14 @@ impl ResumeData {
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let tmp = path.with_extension("diphy-resume.tmp");
-        fs::write(&tmp, self.encode())?;
-        // Make the new contents durable before they replace the old file.
-        fs::File::open(&tmp)?.sync_all()?;
+        // Write and sync through one handle opened for writing: on Windows,
+        // syncing a read-only handle fails with "Access is denied".
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&self.encode())?;
+            // Make the new contents durable before they replace the old file.
+            f.sync_all()?;
+        }
         // `rename` replaces an existing file on Windows too (std uses
         // MOVEFILE_REPLACE_EXISTING).
         fs::rename(&tmp, path)
