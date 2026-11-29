@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use diphy_core::Metainfo;
 use std::path::{Path, PathBuf};
 
+mod connect;
 mod peers;
 
 #[derive(Parser)]
@@ -49,6 +50,26 @@ enum Command {
         #[arg(short, long)]
         verbose: bool,
     },
+    /// Connect to peers and download + SHA-1 verify one piece (end-to-end test).
+    Connect {
+        /// Path to the .torrent file
+        torrent: PathBuf,
+        /// Which piece to fetch
+        #[arg(long, default_value_t = 0)]
+        piece: u32,
+        /// Peers to try at the same time
+        #[arg(long, default_value_t = 30)]
+        concurrency: usize,
+        /// Give up after this many seconds
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+        /// Save the verified piece to this file
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Show every peer attempt
+        #[arg(short, long)]
+        verbose: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -72,13 +93,34 @@ fn main() -> Result<()> {
                 timeout_secs: timeout,
                 verbose,
             };
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .context("starting async runtime")?
-                .block_on(peers::run(&m, &opts))
+            runtime()?.block_on(peers::run(&m, &opts))
+        }
+        Command::Connect {
+            torrent,
+            piece,
+            concurrency,
+            timeout,
+            out,
+            verbose,
+        } => {
+            let m = load(&torrent)?;
+            let opts = connect::Options {
+                piece,
+                concurrency,
+                timeout_secs: timeout,
+                out,
+                verbose,
+            };
+            runtime()?.block_on(connect::run(&m, &opts))
         }
     }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting async runtime")
 }
 
 fn load(path: &Path) -> Result<Metainfo> {

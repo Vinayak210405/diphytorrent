@@ -18,6 +18,11 @@ pub struct HttpTrackerConfig {
     /// few KB; this stops a broken or hostile tracker from eating memory.
     pub max_response_bytes: usize,
     pub user_agent: String,
+    /// Bind outgoing requests to this local address. Use
+    /// `Some(Ipv4Addr::UNSPECIFIED.into())` to force IPv4: a tracker mostly
+    /// returns peers of the address family you contacted it over, so
+    /// announcing over both families gets both kinds of peers.
+    pub local_address: Option<std::net::IpAddr>,
 }
 
 impl Default for HttpTrackerConfig {
@@ -27,6 +32,7 @@ impl Default for HttpTrackerConfig {
             request_timeout: Duration::from_secs(20),
             max_response_bytes: 2 * 1024 * 1024,
             user_agent: format!("Diphytorrent/{}", env!("CARGO_PKG_VERSION")),
+            local_address: None,
         }
     }
 }
@@ -54,6 +60,7 @@ impl HttpTracker {
             .timeout(config.request_timeout)
             .user_agent(config.user_agent.clone())
             .redirect(reqwest::redirect::Policy::limited(5))
+            .local_address(config.local_address)
             .build()
             .map_err(|e| TrackerError::Http(error_chain(&e)))?;
         Ok(HttpTracker { client, config })
