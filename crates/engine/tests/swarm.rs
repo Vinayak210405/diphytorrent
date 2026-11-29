@@ -32,6 +32,10 @@ struct Torrent {
 }
 
 fn make_torrent(name: &str) -> Torrent {
+    make_torrent_opts(name, false)
+}
+
+fn make_torrent_opts(name: &str, private: bool) -> Torrent {
     let total: u64 = FILES.iter().map(|f| f.1).sum();
     let data: Vec<u8> = (0..total)
         .map(|i| ((i * 2_654_435_761) >> 13) as u8)
@@ -59,6 +63,9 @@ fn make_torrent(name: &str) -> Torrent {
     info.insert(b"piece length".to_vec(), Value::Int(PIECE as i64));
     info.insert(b"pieces".to_vec(), Value::Bytes(pieces));
     info.insert(b"files".to_vec(), files);
+    if private {
+        info.insert(b"private".to_vec(), Value::Int(1));
+    }
     let mut root = BTreeMap::new();
     root.insert(b"info".to_vec(), Value::Dict(info));
     let meta = Metainfo::from_bytes(&bencode::encode(&Value::Dict(root))).unwrap();
@@ -214,6 +221,7 @@ fn test_cfg() -> EngineConfig {
         request_timeout: Duration::from_secs(5),
         retry_backoff: Duration::from_millis(300),
         resume_save_interval: Duration::from_millis(500),
+        pex_interval: Duration::from_millis(300),
         ..EngineConfig::default()
     }
 }
@@ -476,6 +484,18 @@ fn start_engine(
     listen_on: bool,
     peers: &[SocketAddr],
 ) -> Engine {
+    start_engine_with(t, out, id, seed, listen_on, peers, |c| c)
+}
+
+fn start_engine_with(
+    t: &Torrent,
+    out: &Path,
+    id: [u8; 20],
+    seed: bool,
+    listen_on: bool,
+    peers: &[SocketAddr],
+    tweak: impl FnOnce(EngineConfig) -> EngineConfig,
+) -> Engine {
     let (peer_tx, peer_rx) = mpsc::channel(64);
     for p in peers {
         peer_tx.try_send(*p).unwrap();
@@ -488,11 +508,11 @@ fn start_engine(
     } else {
         (vec![], None)
     };
-    let cfg = EngineConfig {
+    let cfg = tweak(EngineConfig {
         seed,
         choke_interval: Duration::from_millis(500),
         ..test_cfg()
-    };
+    });
     let meta = t.meta.clone();
     let out = out.to_path_buf();
     let handle = tokio::spawn(async move {
@@ -595,26 +615,31 @@ async fn our_seed_uploads_over_outgoing_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pieces_relay_through_a_downloading_peer() {
     // A (seed) -> B (downloading, seeds afterwards) -> C. C never talks to A,
-    // so everything C gets, B must have re-uploaded as it arrived.
+    // so everything C gets, B must have re-uploaded as it arrived. PEX is
+    // off here: with it, B would (correctly) tell C about A.
     let t = make_torrent("relay");
     let (dir_a, dir_b, dir_c) = (temp_dir("relayA"), temp_dir("relayB"), temp_dir("relayC"));
     place_full_data(&t, &dir_a);
-    let a = start_engine(&t, &dir_a, *b"-DP0010-AAAAAAAAAAA3", true, true, &[]);
-    let mut b = start_engine(
+    let a = start_engine_with(&t, &dir_a, *b"-DP0010-AAAAAAAAAAA3", true, true, &[], |c| {
+        EngineConfig { pex: false, ..c }
+    });
+    let mut b = start_engine_with(
         &t,
         &dir_b,
         *b"-DP0010-BBBBBBBBBBB3",
         true,
         true,
         &[local(a.port.unwrap())],
+        |c| EngineConfig { pex: false, ..c },
     );
-    let mut c = start_engine(
+    let mut c = start_engine_with(
         &t,
         &dir_c,
         *b"-DP0010-CCCCCCCCCCC3",
         false,
         false,
         &[local(b.port.unwrap())],
+        |c| EngineConfig { pex: false, ..c },
     );
     wait_complete(&mut c, 40).await;
     let sc = stop(c).await;
@@ -636,12 +661,20 @@ async fn pieces_relay_through_a_downloading_peer() {
 /// A raw client talking to our seed, to check it serves correctly and
 /// disconnects abusive requests.
 async fn raw_leecher(t: &Torrent, port: u16) -> (TcpStream, Vec<u8>) {
+    raw_leecher_ext(t, port, false).await
+}
+
+async fn raw_leecher_ext(t: &Torrent, port: u16, extensions: bool) -> (TcpStream, Vec<u8>) {
     let mut s = TcpStream::connect(local(port)).await.unwrap();
     let ih: [u8; 20] = t.meta.info_hash.as_bytes().try_into().unwrap();
     // A unique peer id per connection: the seed rejects duplicates.
     let mut id = *b"-XX0001-rawleecher00";
     getrandom::fill(&mut id[8..]).unwrap();
-    s.write_all(&Handshake::new(ih, id).encode()).await.unwrap();
+    let mut hs_out = Handshake::new(ih, id);
+    if extensions {
+        hs_out = hs_out.with_extensions();
+    }
+    s.write_all(&hs_out.encode()).await.unwrap();
     let mut hs = [0u8; 68];
     s.read_exact(&mut hs).await.unwrap();
     assert_eq!(&hs[28..48], &ih);
@@ -765,4 +798,224 @@ async fn seed_serves_valid_requests_and_drops_abusive_ones() {
     let sa = stop(a).await;
     assert!(sa.uploaded >= 16384);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// PEX (BEP 11)
+// ---------------------------------------------------------------------------
+
+/// Wait until `cond` holds for the engine's progress.
+async fn wait_for(e: &mut Engine, secs: u64, what: &str, cond: impl Fn(&Progress) -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        if cond(&e.progress.borrow()) {
+            return;
+        }
+        tokio::select! {
+            r = e.progress.changed() => if r.is_err() { panic!("engine stopped while waiting for {what}") },
+            _ = tokio::time::sleep_until(deadline) => panic!("timed out waiting for {what}: {:?}", *e.progress.borrow()),
+        }
+    }
+}
+
+/// A seeds; B and C each only know A. A's upload is throttled so the
+/// downloads overlap several PEX rounds.
+async fn pex_swarm(private: bool) -> (Summary, Summary, Summary, Torrent, [PathBuf; 3]) {
+    let t = make_torrent_opts(if private { "pex private" } else { "pex public" }, private);
+    let dirs = [temp_dir("pexA"), temp_dir("pexB"), temp_dir("pexC")];
+    place_full_data(&t, &dirs[0]);
+    let a = start_engine_with(
+        &t,
+        &dirs[0],
+        *b"-DP0010-PEXAAAAAAAAA",
+        true,
+        true,
+        &[],
+        |c| EngineConfig {
+            max_upload_rate: Some(512 * 1024),
+            ..c
+        },
+    );
+    let a_addr = local(a.port.unwrap());
+    let mut b = start_engine(
+        &t,
+        &dirs[1],
+        *b"-DP0010-PEXBBBBBBBBB",
+        true,
+        true,
+        &[a_addr],
+    );
+    let mut c = start_engine(
+        &t,
+        &dirs[2],
+        *b"-DP0010-PEXCCCCCCCCC",
+        true,
+        true,
+        &[a_addr],
+    );
+    if private {
+        wait_complete(&mut b, 40).await;
+        wait_complete(&mut c, 40).await;
+        // Give PEX every chance to (wrongly) happen.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    } else {
+        wait_for(&mut b, 20, "B to learn a peer via PEX", |p| {
+            p.pex_learned >= 1
+        })
+        .await;
+        wait_for(&mut c, 20, "C to learn a peer via PEX", |p| {
+            p.pex_learned >= 1
+        })
+        .await;
+        wait_complete(&mut b, 40).await;
+        wait_complete(&mut c, 40).await;
+    }
+    let sb = stop(b).await;
+    let sc = stop(c).await;
+    let sa = stop(a).await;
+    (sa, sb, sc, t, dirs)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pex_lets_peers_find_each_other() {
+    let (_, sb, sc, t, dirs) = pex_swarm(false).await;
+    assert!(sb.complete && sc.complete);
+    assert!(
+        sb.pex_learned >= 1 && sc.pex_learned >= 1,
+        "B {} C {}",
+        sb.pex_learned,
+        sc.pex_learned
+    );
+    // A is a seed, so anything B or C uploaded went to the other one: they
+    // really connected to each other through what PEX told them.
+    assert!(
+        sb.uploaded + sc.uploaded > 0,
+        "B and C never exchanged data"
+    );
+    assert_files_match(&t, &sb.path);
+    assert_files_match(&t, &sc.path);
+    for d in dirs {
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_torrents_never_use_pex() {
+    let (_, sb, sc, t, dirs) = pex_swarm(true).await;
+    assert!(sb.complete && sc.complete);
+    assert_eq!(
+        (sb.pex_learned, sc.pex_learned),
+        (0, 0),
+        "BEP 27: no PEX on private torrents"
+    );
+    assert_files_match(&t, &sc.path);
+    for d in dirs {
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_handshake_contents() {
+    for private in [false, true] {
+        let t = make_torrent_opts(if private { "ext private" } else { "ext public" }, private);
+        let dir = temp_dir("ext");
+        place_full_data(&t, &dir);
+        let mut a = start_engine(&t, &dir, *b"-DP0010-EXTAAAAAAAAA", true, true, &[]);
+        wait_complete(&mut a, 10).await;
+        let port = a.port.unwrap();
+
+        // A client that supports extensions gets our extension handshake.
+        let (mut s, mut buf) = raw_leecher_ext(&t, port, true).await;
+        let mut ext = None;
+        for _ in 0..5 {
+            match next_msg(&mut s, &mut buf).await {
+                Some(Message::Extended { id: 0, payload }) => {
+                    ext = Some(diphy_peer::ExtHandshake::decode(&payload).unwrap());
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        let ext = ext.expect("no extension handshake");
+        assert_eq!(ext.listen_port, Some(port));
+        assert_eq!(
+            ext.ut_pex.is_some(),
+            !private,
+            "ut_pex offered only for public torrents"
+        );
+
+        // A client without the extension bit never gets message 20.
+        let (mut s, mut buf) = raw_leecher_ext(&t, port, false).await;
+        s.write_all(&Message::Interested.encode()).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), next_msg(&mut s, &mut buf)).await
+            {
+                Ok(Some(Message::Extended { .. })) => {
+                    panic!("sent an extension message to a non-extension peer")
+                }
+                Ok(None) => break,
+                _ => {}
+            }
+        }
+        stop(a).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peers_dialling_each_other_still_transfer() {
+    // Two peers that dial each other at the same moment may get two TCP
+    // connections and must close one. The tie-break rule itself is tested
+    // exhaustively in `session::tests`; this checks the whole path works
+    // end to end (the exact race is too timing-dependent to force here).
+    let t = make_torrent("simultaneous");
+    for round in 0..5 {
+        let (dir_a, dir_b) = (temp_dir("simA"), temp_dir("simB"));
+        place_full_data(&t, &dir_a);
+        // A long retry delay, so a wrong tie-break (both connections
+        // closed) can't be rescued by simply reconnecting.
+        let nopex = |c| EngineConfig {
+            pex: false,
+            retry_backoff: Duration::from_secs(60),
+            ..c
+        };
+        let (la, pa) = listen::bind(0, 1).unwrap();
+        let (lb, pb) = listen::bind(0, 1).unwrap();
+        // Ids chosen so either ordering of the tie-break is exercised.
+        let (ida, idb) = if round % 2 == 0 {
+            (*b"-DP0010-SIMAAAAAAAA1", *b"-DP0010-SIMBBBBBBBB1")
+        } else {
+            (*b"-DP0010-SIMZZZZZZZZ1", *b"-DP0010-SIMBBBBBBBB1")
+        };
+        let start = |dir: PathBuf, id: [u8; 20], seed: bool, l, other: u16| {
+            let (peer_tx, peer_rx) = mpsc::channel(4);
+            peer_tx.try_send(local(other)).unwrap();
+            let (stop, stop_rx) = watch::channel(false);
+            let (prog_tx, progress) = watch::channel(Progress::default());
+            let meta = t.meta.clone();
+            let cfg = nopex(EngineConfig { seed, ..test_cfg() });
+            let handle = tokio::spawn(async move {
+                download(&meta, &dir, id, cfg, peer_rx, stop_rx, prog_tx, l)
+                    .await
+                    .unwrap()
+            });
+            Engine {
+                handle,
+                port: None,
+                stop,
+                progress,
+                _peers: peer_tx,
+            }
+        };
+        let a = start(dir_a.clone(), ida, true, la, pb);
+        let mut b = start(dir_b.clone(), idb, false, lb, pa);
+        wait_complete(&mut b, 20).await;
+        let sb = stop(b).await;
+        assert!(sb.complete, "round {round}: {sb:?}");
+        stop(a).await;
+        std::fs::remove_dir_all(&dir_a).unwrap();
+        std::fs::remove_dir_all(&dir_b).unwrap();
+    }
 }

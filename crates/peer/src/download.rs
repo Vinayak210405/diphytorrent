@@ -221,7 +221,7 @@ pub async fn download_piece<S: AsyncRead + AsyncWrite + Unpin>(
                     return Ok((data, stats));
                 }
             }
-            Message::Port(_) | Message::Unknown { .. } => {}
+            Message::Port(_) | Message::Extended { .. } | Message::Unknown { .. } => {}
         }
 
         // Declare interest as soon as we know the peer has the piece.

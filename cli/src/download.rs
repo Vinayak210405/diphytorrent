@@ -188,6 +188,13 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
             summary.uploaded as f64 / last.total_bytes.max(1) as f64
         );
     }
+    if summary.pex_learned > 0 {
+        let n = summary.pex_learned;
+        println!(
+            "  via PEX:    {n} peer address{} learned from other peers",
+            if n == 1 { "" } else { "es" }
+        );
+    }
     if summary.hash_failures > 0 {
         println!(
             "  bad pieces: {} rejected by SHA-1 check and downloaded again",

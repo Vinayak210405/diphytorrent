@@ -20,6 +20,12 @@ fn listener(addr: SocketAddr) -> io::Result<TcpListener> {
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
+    // Linux/macOS refuse to re-bind a port that still has connections in
+    // TIME_WAIT (e.g. right after restarting) unless SO_REUSEADDR is set.
+    // On Windows SO_REUSEADDR means something else (it lets another
+    // program steal the port), and isn't needed there.
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     socket.listen(128)?;
@@ -66,6 +72,27 @@ mod tests {
         let (second, port2) = bind(port, 5).unwrap();
         assert_ne!(port, port2);
         drop((first, second));
+    }
+
+    #[tokio::test]
+    async fn rebinds_same_port_right_after_restart() {
+        // Listen, have a connection closed by our side (leaves TIME_WAIT on
+        // our port), stop listening, and listen again on the same port.
+        let (ls, port) = bind(0, 1).unwrap();
+        let v4 = ls.into_iter().next().unwrap();
+        let client = tokio::spawn(async move {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let mut b = [0u8; 1];
+            let _ = tokio::io::AsyncReadExt::read(&mut c, &mut b).await;
+        });
+        let (s, _) = v4.accept().await.unwrap();
+        drop(s); // we close first: TIME_WAIT is on the listening side
+        client.await.unwrap();
+        drop(v4);
+        let (_again, port2) = bind(port, 1).expect("re-binding the same port failed");
+        assert_eq!(port, port2);
     }
 
     #[tokio::test]

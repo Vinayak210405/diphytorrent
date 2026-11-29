@@ -32,8 +32,14 @@ pub enum Message {
     },
     /// BEP 5: the peer's DHT port.
     Port(u16),
-    /// Anything else (fast extension, extension protocol, ...). Kept rather
-    /// than rejected so new message types never break a connection.
+    /// BEP 10 extension protocol (message id 20). `id` 0 is the extension
+    /// handshake; other ids are whatever the receiver assigned (ut_pex...).
+    Extended {
+        id: u8,
+        payload: Vec<u8>,
+    },
+    /// Anything else (fast extension, ...). Kept rather than rejected so new
+    /// message types never break a connection.
     Unknown {
         id: u8,
         payload: Vec<u8>,
@@ -54,6 +60,7 @@ impl Message {
             Message::Piece { .. } => 7,
             Message::Cancel { .. } => 8,
             Message::Port(_) => 9,
+            Message::Extended { .. } => 20,
             Message::Unknown { id, .. } => *id,
         })
     }
@@ -87,6 +94,10 @@ impl Message {
                 out.extend_from_slice(data);
             }
             Message::Port(p) => out.extend_from_slice(&p.to_be_bytes()),
+            Message::Extended { id, payload } => {
+                out.push(*id);
+                out.extend_from_slice(payload);
+            }
             Message::Unknown { payload, .. } => out.extend_from_slice(payload),
             _ => {}
         }
@@ -164,6 +175,11 @@ pub fn decode_frame(buf: &[u8], max_len: u32) -> Result<Option<(Message, usize)>
         },
         9 if p.len() != 2 => return bad("port"),
         9 => Message::Port(u16::from_be_bytes([p[0], p[1]])),
+        20 if p.is_empty() => return bad("extended"),
+        20 => Message::Extended {
+            id: p[0],
+            payload: p[1..].to_vec(),
+        },
         _ => Message::Unknown {
             id,
             payload: p.to_vec(),
@@ -203,8 +219,12 @@ mod tests {
                 length: 16384,
             },
             Message::Port(6881),
+            Message::Extended {
+                id: 0,
+                payload: b"d1:md6:ut_pexi1eee".to_vec(),
+            },
             Message::Unknown {
-                id: 20,
+                id: 21,
                 payload: b"d1:md11:ut_metadatai1eee".to_vec(),
             },
         ]
@@ -275,6 +295,7 @@ mod tests {
             &[0, 0, 0, 5, 6, 0, 0, 0, 1], // request too short
             &[0, 0, 0, 5, 7, 0, 0, 0, 1], // piece without begin
             &[0, 0, 0, 2, 9, 1],          // port too short
+            &[0, 0, 0, 1, 20],            // extended without an id
         ];
         for c in cases {
             assert!(

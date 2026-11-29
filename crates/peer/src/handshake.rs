@@ -32,6 +32,12 @@ impl Handshake {
         }
     }
 
+    /// Advertise the extension protocol (BEP 10): reserved byte 5, bit 0x10.
+    pub fn with_extensions(mut self) -> Self {
+        self.reserved[5] |= 0x10;
+        self
+    }
+
     pub fn encode(&self) -> [u8; HANDSHAKE_LEN] {
         let mut out = [0u8; HANDSHAKE_LEN];
         out[0] = 19;
@@ -109,6 +115,8 @@ mod tests {
         h.reserved[7] = 0x05;
         h.reserved[5] = 0x10;
         assert!(h.supports_dht() && h.supports_fast() && h.supports_extensions());
+        let e = Handshake::new([0; 20], [0; 20]).with_extensions();
+        assert!(e.supports_extensions() && !e.supports_dht());
     }
 
     #[test]

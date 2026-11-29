@@ -61,6 +61,11 @@ pub struct EngineConfig {
     pub choke_interval: Duration,
     /// How often the optimistic unchoke rotates.
     pub optimistic_interval: Duration,
+    /// Exchange peer lists with peers (BEP 11). Always off for private
+    /// torrents (BEP 27), whatever this says.
+    pub pex: bool,
+    /// How often to send PEX updates to each peer.
+    pub pex_interval: Duration,
 }
 
 impl Default for EngineConfig {
@@ -86,6 +91,8 @@ impl Default for EngineConfig {
             max_upload_rate: None,
             choke_interval: Duration::from_secs(10),
             optimistic_interval: Duration::from_secs(30),
+            pex: true,
+            pex_interval: Duration::from_secs(60),
         }
     }
 }
@@ -139,6 +146,8 @@ pub struct Progress {
     pub uploaded: u64,
     /// Upload bytes per second, smoothed.
     pub upload_rate: f64,
+    /// Peer addresses learned through PEX.
+    pub pex_learned: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +162,7 @@ pub struct Summary {
     /// How sessions ended, by category.
     pub exits: BTreeMap<&'static str, u32>,
     pub uploaded: u64,
+    pub pex_learned: u64,
 }
 
 pub(crate) enum VerifyMsg {
@@ -179,9 +189,18 @@ pub(crate) struct Shared {
     pub upload_limit: RateLimiter,
     pub uploaded: AtomicU64,
     /// Peer ids we're connected to (one connection per peer).
-    pub peer_ids: Mutex<HashSet<[u8; 20]>>,
+    /// Peer id -> (session, whether we dialled it).
+    pub peer_ids: Mutex<HashMap<[u8; 20], (PeerKey, bool)>>,
     /// Latest rates per session, for the choker.
     pub rates: Mutex<HashMap<PeerKey, PeerRates>>,
+    /// Our listening port, sent in the extension handshake.
+    pub listen_port: Option<u16>,
+    pub pex_enabled: bool,
+    /// Where each connected peer can be reached (shared via PEX).
+    pub listen_addrs: Mutex<HashMap<PeerKey, SocketAddr>>,
+    /// Peers learned from PEX go to the swarm's peer pool.
+    pub pex_tx: mpsc::UnboundedSender<SocketAddr>,
+    pub pex_learned: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -281,6 +300,7 @@ pub async fn download(
                         path,
                         exits: BTreeMap::new(),
                         uploaded: 0,
+                        pex_learned: 0,
                     });
                 }
             }
@@ -299,6 +319,11 @@ pub async fn download(
         max_partial,
     );
     let (verify_tx, verify_rx) = mpsc::unbounded_channel();
+    let (pex_tx, mut pex_rx) = mpsc::unbounded_channel::<SocketAddr>();
+    let listen_port = listeners
+        .first()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port());
     let shared = Arc::new(Shared {
         info_hash,
         our_id,
@@ -315,8 +340,14 @@ pub async fn download(
         storage: storage.clone(),
         upload_limit: RateLimiter::new(cfg.max_upload_rate),
         uploaded: AtomicU64::new(0),
-        peer_ids: Mutex::new(HashSet::new()),
+        peer_ids: Mutex::new(HashMap::new()),
         rates: Mutex::new(HashMap::new()),
+        listen_port,
+        // BEP 27: private torrents must only get peers from their tracker.
+        pex_enabled: cfg.pex && !info.private,
+        listen_addrs: Mutex::new(HashMap::new()),
+        pex_tx,
+        pex_learned: AtomicU64::new(0),
     });
 
     // ---- verifier: hash, write, mark ---------------------------------------
@@ -447,14 +478,10 @@ pub async fn download(
                 }
             }
             a = peer_rx.recv(), if peer_rx_open => match a {
-                Some(addr) => {
-                    if addr.port() != 0 && !peers.contains_key(&addr) {
-                        peers.insert(addr, PeerEntry { state: PeerState::Queued, failures: 0 });
-                        queues.entry(family(&addr)).or_default().push_back(addr);
-                    }
-                }
+                Some(addr) => add_candidate(&mut peers, &mut queues, addr),
                 None => peer_rx_open = false,
             },
+            Some(addr) = pex_rx.recv() => add_candidate(&mut peers, &mut queues, addr),
             Some(joined) = active.join_next(), if !active.is_empty() => {
                 let Ok((key, addr, exit, stats)) = joined else { continue };
                 shared.sessions.lock().expect("sessions lock").remove(&key);
@@ -462,6 +489,10 @@ pub async fn download(
                 if let Some(entry) = peers.get_mut(&addr) {
                     if exit.is_permanent() {
                         entry.state = PeerState::Dead;
+                    } else if matches!(exit, Exit::Duplicate) {
+                        // Connected over another connection: not a failure.
+                        // Retry much later in case that connection drops.
+                        entry.state = PeerState::Backoff { until: Instant::now() + cfg.retry_backoff * 5 };
                     } else if matches!(exit, Exit::Finished) {
                         entry.state = PeerState::Queued;
                         queues.entry(family(&addr)).or_default().push_back(addr);
@@ -604,7 +635,29 @@ pub async fn download(
         path,
         exits,
         uploaded: shared.uploaded.load(Ordering::Relaxed),
+        pex_learned: shared.pex_learned.load(Ordering::Relaxed),
     })
+}
+
+/// Most peer addresses we keep. PEX lets peers tell us about others, so
+/// without a cap a hostile swarm could grow this without bound.
+const MAX_KNOWN_PEERS: usize = 2000;
+
+fn add_candidate(
+    peers: &mut HashMap<SocketAddr, PeerEntry>,
+    queues: &mut BTreeMap<Family, VecDeque<SocketAddr>>,
+    addr: SocketAddr,
+) {
+    if addr.port() != 0 && !peers.contains_key(&addr) && peers.len() < MAX_KNOWN_PEERS {
+        peers.insert(
+            addr,
+            PeerEntry {
+                state: PeerState::Queued,
+                failures: 0,
+            },
+        );
+        queues.entry(family(&addr)).or_default().push_back(addr);
+    }
 }
 
 fn fill_progress(
@@ -627,6 +680,7 @@ fn fill_progress(
     p.peers_v6 = shared.connected_v6.load(Ordering::Relaxed);
     p.sessions = sessions;
     p.uploaded = shared.uploaded.load(Ordering::Relaxed);
+    p.pex_learned = shared.pex_learned.load(Ordering::Relaxed);
     p.known_peers = peers
         .values()
         .filter(|e| !matches!(e.state, PeerState::Dead))
