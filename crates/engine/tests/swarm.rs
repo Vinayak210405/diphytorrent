@@ -1,0 +1,438 @@
+//! Whole-download tests against a local swarm of real TCP seeders.
+
+use bencode::Value;
+use diphy_core::Metainfo;
+use diphy_engine::{EngineConfig, Phase, Progress, Summary, download};
+use diphy_peer::message::decode_frame;
+use diphy_peer::{Bitfield, Handshake, Message};
+use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+
+const PIECE: u64 = 64 * 1024;
+// Uneven sizes, an empty file and a tiny one, so pieces cross file
+// boundaries in every way.
+const FILES: &[(&str, u64)] = &[
+    ("big.bin", 1_000_000),
+    ("tiny.txt", 7),
+    ("empty.dat", 0),
+    ("sub/second.bin", 1_500_000),
+    ("CON.txt", 123_456), // reserved name on Windows
+];
+
+struct Torrent {
+    meta: Metainfo,
+    data: Arc<Vec<u8>>,
+}
+
+fn make_torrent(name: &str) -> Torrent {
+    let total: u64 = FILES.iter().map(|f| f.1).sum();
+    let data: Vec<u8> = (0..total)
+        .map(|i| ((i * 2_654_435_761) >> 13) as u8)
+        .collect();
+    let pieces: Vec<u8> = data
+        .chunks(PIECE as usize)
+        .flat_map(|c| <[u8; 20]>::from(Sha1::digest(c)))
+        .collect();
+    let files = Value::List(
+        FILES
+            .iter()
+            .map(|(path, len)| {
+                let mut d = BTreeMap::new();
+                d.insert(b"length".to_vec(), Value::Int(*len as i64));
+                d.insert(
+                    b"path".to_vec(),
+                    Value::List(path.split('/').map(Value::from).collect()),
+                );
+                Value::Dict(d)
+            })
+            .collect(),
+    );
+    let mut info = BTreeMap::new();
+    info.insert(b"name".to_vec(), Value::from(name));
+    info.insert(b"piece length".to_vec(), Value::Int(PIECE as i64));
+    info.insert(b"pieces".to_vec(), Value::Bytes(pieces));
+    info.insert(b"files".to_vec(), files);
+    let mut root = BTreeMap::new();
+    root.insert(b"info".to_vec(), Value::Dict(info));
+    let meta = Metainfo::from_bytes(&bencode::encode(&Value::Dict(root))).unwrap();
+    Torrent {
+        meta,
+        data: Arc::new(data),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Good,
+    /// Only even-numbered pieces.
+    EvenOnly,
+    /// Flips a byte in every block.
+    Corrupt,
+    /// Chokes us every few blocks, then unchokes.
+    ChokeCycle,
+    /// Delay before every block.
+    Slow(u64),
+    /// A good seeder that waits before unchoking.
+    LateUnchoke(u64),
+    WrongTorrent,
+}
+
+async fn seeder(t: &Torrent, mode: Mode) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let info_hash: [u8; 20] = t.meta.info_hash.as_bytes().try_into().unwrap();
+    let data = t.data.clone();
+    let n = t.meta.info.num_pieces() as u32;
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            tokio::spawn(serve(sock, info_hash, data.clone(), n, mode));
+        }
+    });
+    addr
+}
+
+async fn serve(mut s: TcpStream, info_hash: [u8; 20], data: Arc<Vec<u8>>, n: u32, mode: Mode) {
+    let mut hs = [0u8; 68];
+    if s.read_exact(&mut hs).await.is_err() {
+        return;
+    }
+    let mut id = *b"-FK0001-seeder000000";
+    getrandom::fill(&mut id[14..]).unwrap();
+    let ih = if matches!(mode, Mode::WrongTorrent) {
+        [0xEE; 20]
+    } else {
+        info_hash
+    };
+    if s.write_all(&Handshake::new(ih, id).encode()).await.is_err() {
+        return;
+    }
+    let mut bf = Bitfield::empty(n);
+    for i in 0..n {
+        if !matches!(mode, Mode::EvenOnly) || i % 2 == 0 {
+            bf.set(i);
+        }
+    }
+    if s.write_all(&Message::Bitfield(bf.as_bytes().to_vec()).encode())
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 16 * 1024];
+    let mut served = 0u32;
+    loop {
+        let msg = loop {
+            match decode_frame(&buf, 1 << 20) {
+                Ok(Some((m, used))) => {
+                    buf.drain(..used);
+                    break m;
+                }
+                Ok(None) => {}
+                Err(_) => return,
+            }
+            match s.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(k) => buf.extend_from_slice(&tmp[..k]),
+            }
+        };
+        match msg {
+            Message::Interested => {
+                if let Mode::LateUnchoke(ms) = mode {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                if s.write_all(&Message::Unchoke.encode()).await.is_err() {
+                    return;
+                }
+            }
+            Message::Request {
+                index,
+                begin,
+                length,
+            } => {
+                if !bf.has(index) || length > 16384 {
+                    continue;
+                }
+                if let Mode::Slow(ms) = mode {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                let start = (index as u64 * PIECE + begin as u64) as usize;
+                let Some(slice) = data.get(start..start + length as usize) else {
+                    continue;
+                };
+                let mut block = slice.to_vec();
+                if matches!(mode, Mode::Corrupt) {
+                    block[0] ^= 0xFF;
+                }
+                let m = Message::Piece {
+                    index,
+                    begin,
+                    data: block,
+                };
+                if s.write_all(&m.encode()).await.is_err() {
+                    return;
+                }
+                served += 1;
+                if matches!(mode, Mode::ChokeCycle) && served % 12 == 0 {
+                    // Choke, pause, forget queued requests, unchoke: like a
+                    // real client rotating its unchoke slots.
+                    if s.write_all(&Message::Choke.encode()).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    buf.clear();
+                    if s.write_all(&Message::Unchoke.encode()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let mut r = [0u8; 8];
+    getrandom::fill(&mut r).unwrap();
+    let hex: String = r.iter().map(|b| format!("{b:02x}")).collect();
+    let d = std::env::temp_dir().join(format!("diphy-swarm-{tag}-{hex}"));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn test_cfg() -> EngineConfig {
+    EngineConfig {
+        connect_timeout: Duration::from_secs(2),
+        handshake_timeout: Duration::from_secs(2),
+        request_timeout: Duration::from_secs(5),
+        retry_backoff: Duration::from_millis(300),
+        resume_save_interval: Duration::from_millis(500),
+        ..EngineConfig::default()
+    }
+}
+
+struct Run {
+    summary: Summary,
+}
+
+async fn run_download(
+    t: &Torrent,
+    out: &Path,
+    peers: &[SocketAddr],
+    stop_at_fraction: Option<f64>,
+) -> Run {
+    let (peer_tx, peer_rx) = mpsc::channel(64);
+    for p in peers {
+        peer_tx.send(*p).await.unwrap();
+    }
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (prog_tx, mut prog_rx) = watch::channel(Progress::default());
+    if let Some(frac) = stop_at_fraction {
+        tokio::spawn(async move {
+            while prog_rx.changed().await.is_ok() {
+                let p = prog_rx.borrow().clone();
+                if p.total_pieces > 0 && p.have_pieces as f64 >= p.total_pieces as f64 * frac {
+                    let _ = stop_tx.send(true);
+                    return;
+                }
+            }
+        });
+    } else {
+        std::mem::forget(stop_tx);
+    }
+    let summary = tokio::time::timeout(
+        Duration::from_secs(60),
+        download(
+            &t.meta,
+            out,
+            *b"-DP0010-testtesttest",
+            test_cfg(),
+            peer_rx,
+            stop_rx,
+            prog_tx,
+        ),
+    )
+    .await
+    .expect("download timed out")
+    .expect("download failed");
+    drop(peer_tx);
+    Run { summary }
+}
+
+fn assert_files_match(t: &Torrent, root: &Path) {
+    let mut offset = 0usize;
+    for (path, len) in FILES {
+        let mut p = root.to_path_buf();
+        for c in path.split('/') {
+            p.push(diphy_engine::storage::sanitize_component(c));
+        }
+        let got = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        assert_eq!(got.len() as u64, *len, "{}", p.display());
+        assert!(
+            got == t.data[offset..offset + *len as usize],
+            "content mismatch in {}",
+            p.display()
+        );
+        offset += *len as usize;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_download_with_misbehaving_peers() {
+    // ':' and '?' are invalid on Windows: exercises path sanitizing.
+    let t = make_torrent("swarm test: data?");
+    let peers = vec![
+        seeder(&t, Mode::Corrupt).await,
+        seeder(&t, Mode::WrongTorrent).await,
+        seeder(&t, Mode::EvenOnly).await,
+        seeder(&t, Mode::ChokeCycle).await,
+        seeder(&t, Mode::Slow(5)).await,
+        seeder(&t, Mode::Good).await,
+    ];
+    let out = temp_dir("full");
+    let r = run_download(&t, &out, &peers, None).await;
+    let s = &r.summary;
+    assert!(s.complete, "{s:?}");
+    assert_eq!(s.path.file_name().unwrap(), "swarm test_ data_");
+    assert_files_match(&t, &s.path);
+    // Only one peer sends bad data, so at most one may be banned: innocent
+    // peers that shared a bad piece go on parole, never straight to a ban.
+    // (The corrupt one may not get banned if the download finishes first.)
+    let banned = s.exits.get("banned (bad data)").copied().unwrap_or(0);
+    assert!(banned <= 1, "innocent peer banned: {s:?}");
+    assert!(
+        s.exits.get("wrong torrent").copied().unwrap_or(0) >= 1,
+        "{s:?}"
+    );
+    assert!(out.join("swarm test_ data_.diphy-resume").exists());
+
+    // Running again finds everything done via resume data, downloads nothing.
+    let again = run_download(&t, &out, &peers, None).await.summary;
+    assert!(again.complete);
+    assert_eq!(again.downloaded, 0);
+    assert_eq!(again.resumed_pieces, t.meta.info.num_pieces() as u32);
+    std::fs::remove_dir_all(&out).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bans_the_peer_sending_bad_data() {
+    let t = make_torrent("ban test");
+    // The good peer unchokes late, so the corrupt one is guaranteed to
+    // deliver whole pieces alone first: those fail and must get it banned.
+    let peers = vec![
+        seeder(&t, Mode::Corrupt).await,
+        seeder(&t, Mode::LateUnchoke(500)).await,
+    ];
+    let out = temp_dir("ban");
+    let s = run_download(&t, &out, &peers, None).await.summary;
+    assert!(s.complete, "{s:?}");
+    assert!(s.hash_failures >= 1, "{s:?}");
+    assert_eq!(s.exits.get("banned (bad data)").copied(), Some(1), "{s:?}");
+    assert_files_match(&t, &s.path);
+    std::fs::remove_dir_all(&out).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_after_interruption() {
+    let t = make_torrent("resume test");
+    let n = t.meta.info.num_pieces() as u32;
+    let total = t.meta.info.total_length();
+    let slow = seeder(&t, Mode::Slow(40)).await;
+    let out = temp_dir("resume");
+
+    // First run: stop at ~40%.
+    let first = run_download(&t, &out, &[slow], Some(0.4)).await.summary;
+    assert!(!first.complete);
+    let resume = out.join("resume test.diphy-resume");
+    let bytes = std::fs::read(&resume).unwrap();
+    let saved = bencode::decode(&bytes).unwrap();
+    let saved_bf =
+        Bitfield::from_bytes(saved.get("bitfield").unwrap().as_bytes().unwrap(), n).unwrap();
+    assert!(
+        saved_bf.count() >= n * 2 / 5,
+        "saved {} of {n}",
+        saved_bf.count()
+    );
+    assert!(saved_bf.count() < n);
+
+    // Second run with a fast peer: only the rest is downloaded.
+    let fast = seeder(&t, Mode::Good).await;
+    let second = run_download(&t, &out, &[fast], None).await.summary;
+    assert!(second.complete);
+    assert_eq!(second.resumed_pieces, saved_bf.count());
+    assert!(second.downloaded < total, "re-downloaded everything");
+    assert!(second.downloaded + saved_bf.count() as u64 * PIECE >= total - PIECE);
+    assert_files_match(&t, &second.path);
+    std::fs::remove_dir_all(&out).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recheck_reuses_existing_data_without_resume_file() {
+    let t = make_torrent("recheck test");
+    let n = t.meta.info.num_pieces() as u32;
+    let out = temp_dir("recheck");
+    // Put the correct data on disk, then damage the first 3 pieces' bytes.
+    let root = out.join("recheck test");
+    let mut offset = 0usize;
+    for (path, len) in FILES {
+        let mut p = root.clone();
+        for c in path.split('/') {
+            p.push(diphy_engine::storage::sanitize_component(c));
+        }
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut bytes = t.data[offset..offset + *len as usize].to_vec();
+        if offset == 0 {
+            for b in bytes.iter_mut().take(3 * PIECE as usize) {
+                *b = !*b;
+            }
+        }
+        std::fs::write(&p, bytes).unwrap();
+        offset += *len as usize;
+    }
+    let good = seeder(&t, Mode::Good).await;
+    let s = run_download(&t, &out, &[good], None).await.summary;
+    assert!(s.complete);
+    assert_eq!(s.resumed_pieces, n - 3);
+    assert_eq!(s.downloaded, 3 * PIECE);
+    assert_files_match(&t, &s.path);
+    std::fs::remove_dir_all(&out).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stops_cleanly_with_no_peers() {
+    let t = make_torrent("no peers");
+    let out = temp_dir("nopeers");
+    let (_peer_tx, peer_rx) = mpsc::channel(1);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (prog_tx, prog_rx) = watch::channel(Progress::default());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ = stop_tx.send(true);
+    });
+    let s = tokio::time::timeout(
+        Duration::from_secs(10),
+        download(
+            &t.meta,
+            &out,
+            *b"-DP0010-testtesttest",
+            test_cfg(),
+            peer_rx,
+            stop_rx,
+            prog_tx,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!s.complete);
+    assert_eq!(s.downloaded, 0);
+    assert_eq!(prog_rx.borrow().phase, Phase::Stopping);
+    std::fs::remove_dir_all(&out).unwrap();
+}

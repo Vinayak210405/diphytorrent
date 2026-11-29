@@ -4,6 +4,7 @@ use diphy_core::Metainfo;
 use std::path::{Path, PathBuf};
 
 mod connect;
+mod download;
 mod peers;
 
 #[derive(Parser)]
@@ -47,6 +48,26 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         timeout: u64,
         /// Print the full announce URL and extra details
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// Download the whole torrent (resumable: run it again to continue).
+    Download {
+        /// Path to the .torrent file
+        torrent: PathBuf,
+        /// Folder to save into
+        #[arg(long, short = 'o', default_value = ".")]
+        out_dir: PathBuf,
+        /// Maximum simultaneous peer connections
+        #[arg(long, default_value_t = 50)]
+        max_peers: usize,
+        /// How many peers to ask each tracker for
+        #[arg(long, default_value_t = 50)]
+        numwant: u32,
+        /// Ignore saved progress and re-verify every piece on disk
+        #[arg(long)]
+        recheck: bool,
+        /// Log tracker results and peer statistics
         #[arg(short, long)]
         verbose: bool,
     },
@@ -97,6 +118,24 @@ fn main() -> Result<()> {
                 verbose,
             };
             runtime()?.block_on(peers::run(&m, &opts))
+        }
+        Command::Download {
+            torrent,
+            out_dir,
+            max_peers,
+            numwant,
+            recheck,
+            verbose,
+        } => {
+            let m = load(&torrent)?;
+            let opts = download::Options {
+                out_dir,
+                max_peers,
+                numwant,
+                recheck,
+                verbose,
+            };
+            runtime()?.block_on(download::run(&m, &opts))
         }
         Command::Connect {
             torrent,
