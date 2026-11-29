@@ -17,7 +17,8 @@ use diphy_peer::{
     download_piece,
 };
 use diphy_tracker::{
-    AnnounceRequest, Event, HttpTracker, HttpTrackerConfig, TrackerKind, tracker_kind,
+    AnnounceRequest, DEFAULT_RETRY_DELAYS, Event, HttpTracker, HttpTrackerConfig, TrackerError,
+    TrackerKind, tracker_kind,
 };
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -140,7 +141,6 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
     {
         let announced = announced.clone();
         let request = request.clone();
-        let verbose = opts.verbose;
         tokio::spawn(async move {
             let mut set = JoinSet::new();
             for url in http_trackers {
@@ -148,24 +148,41 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
                     let url = url.clone();
                     let request = request.clone();
                     set.spawn(async move {
-                        let res = match tracker_client(force_v4) {
-                            Ok(c) => c.announce(&url, &request).await,
-                            Err(e) => Err(e),
+                        let (res, tries) = match tracker_client(force_v4) {
+                            Ok(c) => {
+                                c.announce_with_retry(&url, &request, &DEFAULT_RETRY_DELAYS)
+                                    .await
+                            }
+                            Err(e) => (Err(e), 1),
                         };
-                        (url, force_v4, res)
+                        (url, force_v4, res, tries)
                     });
                 }
             }
-            while let Some(Ok((url, force_v4, res))) = set.join_next().await {
-                let route = if force_v4 { "IPv4" } else { "default route" };
+            while let Some(Ok((url, force_v4, res, tries))) = set.join_next().await {
+                let route = if force_v4 {
+                    "forced IPv4"
+                } else {
+                    "default route"
+                };
+                let retried = if tries > 1 {
+                    format!(" after {tries} attempts")
+                } else {
+                    String::new()
+                };
                 match res {
                     Ok(r) => {
                         println!(
-                            "tracker {url} ({route}): {} peers ({} seeders, {} leechers)",
+                            "tracker {url} ({route}): {} peers ({} seeders, {} leechers){retried}",
                             r.peers.len(),
                             r.complete.map_or("?".into(), |n| n.to_string()),
                             r.incomplete.map_or("?".into(), |n| n.to_string()),
                         );
+                        if r.peers.is_empty() {
+                            println!(
+                                "  note: the tracker answered but listed no peers we can use over this route"
+                            );
+                        }
                         announced.lock().expect("lock").push(Announced {
                             url,
                             force_v4,
@@ -177,12 +194,14 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
                             }
                         }
                     }
-                    // Forcing IPv4 against an IPv6-only tracker is expected
-                    // to fail; only mention it in verbose mode.
-                    Err(e) if force_v4 && !verbose => {
-                        let _ = e;
+                    Err(e) => {
+                        println!("tracker {url} ({route}): failed{retried}: {e}");
+                        // Forcing IPv4 against an IPv6-only tracker host
+                        // can't work; say so instead of looking like a bug.
+                        if force_v4 && matches!(e, TrackerError::Connect(_)) {
+                            println!("  note: this tracker may not be reachable over IPv4");
+                        }
                     }
-                    Err(e) => println!("tracker {url} ({route}): failed: {e}"),
                 }
             }
             // Dropping `tx` here tells the connector no more peers are coming.
@@ -329,7 +348,7 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
         }
         None => {
             let why = if seen.is_empty() {
-                "no tracker returned any peers"
+                "no tracker returned any peers (trackers can be briefly overloaded: try again in a minute)"
             } else if tokio::time::Instant::now() >= deadline {
                 "timed out before any peer delivered the piece"
             } else {

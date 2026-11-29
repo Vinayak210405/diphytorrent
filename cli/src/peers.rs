@@ -3,8 +3,8 @@
 use anyhow::{Result, bail};
 use diphy_core::{Metainfo, PeerId};
 use diphy_tracker::{
-    AnnounceRequest, Event, HttpTracker, HttpTrackerConfig, TrackerKind, build_announce_url,
-    tracker_kind,
+    AnnounceRequest, DEFAULT_RETRY_DELAYS, Event, HttpTracker, HttpTrackerConfig, TrackerKind,
+    build_announce_url, tracker_kind,
 };
 use std::time::{Duration, Instant};
 
@@ -76,13 +76,21 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
         }
 
         let t0 = Instant::now();
-        match client.announce(url, &started).await {
+        let (result, tries) = client
+            .announce_with_retry(url, &started, &DEFAULT_RETRY_DELAYS)
+            .await;
+        let retried = if tries > 1 {
+            format!(" (after {tries} attempts)")
+        } else {
+            String::new()
+        };
+        match result {
             Ok(resp) => {
                 successes += 1;
                 let secs = t0.elapsed().as_secs_f64();
                 let n = |v: Option<u64>| v.map_or("?".to_string(), |x| x.to_string());
                 println!(
-                    "  OK in {secs:.1}s: {} seeders, {} leechers, {} peers returned, re-announce every {}",
+                    "  OK in {secs:.1}s{retried}: {} seeders, {} leechers, {} peers returned, re-announce every {}",
                     n(resp.complete),
                     n(resp.incomplete),
                     resp.peers.len(),
@@ -133,7 +141,7 @@ pub async fn run(m: &Metainfo, opts: &Options) -> Result<()> {
                 }
             }
             Err(e) => {
-                println!("  FAILED: {e}\n");
+                println!("  FAILED{retried}: {e}\n");
                 failures.push(format!("{url}: {e}"));
             }
         }

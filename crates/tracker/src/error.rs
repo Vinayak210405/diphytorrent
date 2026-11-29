@@ -39,6 +39,19 @@ fn body_hint(body: &str) -> String {
     }
 }
 
+impl TrackerError {
+    /// Worth retrying: the tracker (or the network) may simply be busy.
+    /// A `failure reason`, a 4xx, or a malformed response won't change on
+    /// retry, so those are permanent.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            TrackerError::Timeout(_) | TrackerError::Connect(_) | TrackerError::Http(_) => true,
+            TrackerError::Status { status, .. } => *status >= 500 || *status == 429,
+            _ => false,
+        }
+    }
+}
+
 impl From<bencode::Error> for TrackerError {
     fn from(e: bencode::Error) -> Self {
         TrackerError::BadResponse(e.to_string())
