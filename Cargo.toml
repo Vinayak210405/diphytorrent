@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/bencode", "crates/core", "crates/tracker", "crates/peer", "crates/engine", "crates/dht", "cli"]
+members = ["crates/bencode", "crates/core", "crates/tracker", "crates/peer", "crates/engine", "crates/dht", "crates/client", "crates/api", "cli"]
+# The desktop app is its own workspace (it needs WebKit to build on Linux).
+exclude = ["app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +18,10 @@ diphy-tracker = { path = "crates/tracker" }
 diphy-peer = { path = "crates/peer" }
 diphy-engine = { path = "crates/engine" }
 diphy-dht = { path = "crates/dht" }
+diphy-client = { path = "crates/client" }
+diphy-api = { path = "crates/api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha1 = "0.10"
 thiserror = "2"
 anyhow = "1"

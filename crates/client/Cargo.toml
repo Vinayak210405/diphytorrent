@@ -1,0 +1,26 @@
+[package]
+name = "diphy-client"
+description = "Diphytorrent client: runs many torrents (trackers, DHT, magnet links, one shared port)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bencode.workspace = true
+diphy-core.workspace = true
+diphy-peer.workspace = true
+diphy-engine.workspace = true
+diphy-dht.workspace = true
+diphy-tracker.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+getrandom.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+sha1.workspace = true

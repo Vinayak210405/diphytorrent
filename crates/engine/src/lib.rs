@@ -21,7 +21,9 @@ pub mod swarm;
 
 pub use diphy_peer::Encryption;
 pub use metadata::{FetchedMetadata, MetadataConfig, MetadataProgress, fetch_metadata};
-pub use swarm::{DhtLink, EngineConfig, EngineError, Phase, Progress, Summary, download};
+pub use swarm::{
+    DhtLink, EngineConfig, EngineError, Listen, Phase, Progress, Summary, download, download_with,
+};
 
 #[cfg(test)]
 pub(crate) mod testutil {

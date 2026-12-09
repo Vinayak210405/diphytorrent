@@ -47,6 +47,10 @@ pub struct HttpTracker {
 
 /// rustls needs a process-wide crypto provider. We pick `ring` explicitly
 /// (see the workspace Cargo.toml for why).
+// Newer rustls releases deprecate the `ring` provider's constructor (it lacks
+// post-quantum key exchange). It's still what we want here: `aws-lc-rs`
+// needs CMake/NASM to build on Windows.
+#[allow(deprecated)]
 fn install_crypto_provider() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
