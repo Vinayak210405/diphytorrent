@@ -176,6 +176,8 @@ async fn two_clients_many_torrents_one_port_each() {
     }
     assert!(matches(&t1, &rb.join("downloads")));
     assert!(matches(&t2, &rb.join("downloads")));
+    // Seeds show no download speed (not the tail of the last average).
+    assert!(b.list().await.iter().all(|s| s.down_rate == 0.0));
     // The magnet's metadata was kept; details now have the file list.
     assert!(
         rb.join("state/torrents")
@@ -185,9 +187,18 @@ async fn two_clients_many_torrents_one_port_each() {
     let d = b.details(&id2).await.unwrap();
     assert_eq!(d.files.as_ref().unwrap().len(), 4);
     assert!(d.magnet.starts_with("magnet:?xt=urn:btih:"));
-    // A uploaded both over incoming connections on its one port.
-    let up: u64 = a.list().await.iter().map(|t| t.uploaded).sum();
-    assert!(up >= t1.meta.info.total_length() + t2.meta.info.total_length());
+    // A uploaded both over incoming connections on its one port. (A's
+    // counters refresh on a timer: give them a moment to catch up.)
+    let want = t1.meta.info.total_length() + t2.meta.info.total_length();
+    let mut up = 0;
+    for _ in 0..50 {
+        up = a.list().await.iter().map(|t| t.uploaded).sum::<u64>();
+        if up >= want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(up >= want, "A uploaded {up} of {want}");
     let g = a.global().await;
     assert_eq!((g.torrents, g.port), (3, a.port()));
 

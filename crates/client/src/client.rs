@@ -690,7 +690,14 @@ fn status_of(e: &Entry) -> TorrentStatus {
     };
     let active = matches!(state, TorrentState::Downloading | TorrentState::Seeding);
     let (down, up) = if active {
-        (p.rate, p.upload_rate)
+        // A seed downloads nothing: don't show the tail of the download
+        // speed's moving average after it finished.
+        let down = if state == TorrentState::Seeding {
+            0.0
+        } else {
+            p.rate
+        };
+        (down, p.upload_rate)
     } else {
         (0.0, 0.0)
     };
