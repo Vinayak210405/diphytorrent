@@ -510,3 +510,40 @@ async fn pausing_mid_download_really_stops_it() {
     std::fs::remove_dir_all(&ra).unwrap();
     std::fs::remove_dir_all(&rb).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn magnet_peers_in_the_link_survive_pause_and_restart() {
+    // The only way B can find A is the `x.pe` address in the magnet link
+    // (no trackers, no DHT, no peers added by hand).
+    let (ra, rb) = (temp_dir("A4"), temp_dir("B4"));
+    let t = torrent("only-xpe", 9);
+    place(&t, &ra.join("downloads"));
+    let mut ca = config(&ra);
+    ca.engine.max_upload_rate = Some(150 * 1024);
+    let a = Client::start(ca).await.unwrap();
+    let a1 = a.add_torrent(&t.bytes, None, false).await.unwrap();
+    wait_for(&a, &a1, 15, "A seeding", is_seeding).await;
+    let b = Client::start(config(&rb)).await.unwrap();
+    let link = format!(
+        "magnet:?xt=urn:btih:{}&x.pe=127.0.0.1:{}",
+        t.meta.info_hash,
+        a.port()
+    );
+    let id = b.add_magnet(&link, None, false).await.unwrap();
+    wait_for(&b, &id, 20, "B downloading", |s| s.progress > 0.1).await;
+    // Paused after the metadata arrived: the restart comes from the saved
+    // .torrent, which has no peers in it.
+    b.pause(&id).await.unwrap();
+    b.resume(&id).await.unwrap();
+    wait_for(&b, &id, 20, "B moving again", |s| s.peers > 0).await;
+    // And across a restart of the whole client.
+    b.shutdown().await;
+    drop(b);
+    let b = Client::start(config(&rb)).await.unwrap();
+    wait_for(&b, &id, 30, "B complete after restart", is_seeding).await;
+    assert!(matches(&t, &rb.join("downloads")));
+    a.shutdown().await;
+    b.shutdown().await;
+    std::fs::remove_dir_all(&ra).unwrap();
+    std::fs::remove_dir_all(&rb).unwrap();
+}

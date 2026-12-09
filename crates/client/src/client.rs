@@ -363,6 +363,14 @@ impl Client {
         let (prog_tx, prog_rx) = watch::channel(Progress::default());
         let pool = PeerPool::new();
         let peers = pool.tx.clone();
+        // A magnet link's peers (`x.pe`) are tried on every start, not just
+        // the first: once the metadata is in, the torrent restarts from its
+        // saved .torrent, which doesn't carry them.
+        if let (Some(mg), Source::Torrent(_)) = (&e.magnet, &source) {
+            for a in &mg.peers {
+                let _ = peers.try_send(*a);
+            }
+        }
         let rx = inner
             .router
             .lock()
