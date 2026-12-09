@@ -16,7 +16,10 @@ crates/
   engine/    engine: piece picker, storage, resume, choker, listener, swarm,
              magnet metadata fetching
   dht/       mainline DHT (BEP 5 + BEP 32): routing table, lookups, announces
+  client/    many torrents at once on one port: router, shared DHT, saved session
+  api/       what the desktop app calls: JSON views, settings, friendly errors
 cli/         `diphy` command-line client
+app/         Diphytorrent desktop app (Tauri + React)
 ```
 
 ## Build and run (Windows / Linux / macOS)
@@ -50,6 +53,22 @@ A magnet download first fetches the torrent's metadata from peers and saves it a
 
 Check the printed info hash against qBittorrent (torrent Properties → General → "Info Hash v1").
 
+## Desktop app
+
+The app lives in `app/`: a React UI (`app/src`) in a Tauri window (`app/src-tauri`). It needs [Node.js](https://nodejs.org) 22 or newer as well as Rust.
+
+```powershell
+cd app
+npm install
+npm run tauri dev      # run it (rebuilds as you edit)
+npm test               # the UI's tests
+npm run tauri build    # an installer: app\src-tauri\target\release\bundle\nsis\
+```
+
+What it does: add `.torrent` files (button, Ctrl+O, drag and drop, or double-click one in Explorer once installed) and magnet links (button, Ctrl+U, paste anywhere, or click one in a browser once installed); pause, resume and remove (optionally deleting the downloaded files, and only those); per-torrent details, files and trackers; filters, search and sorting; settings for the download folder, port, DHT, encryption, peers, upload limit and seeding. All torrents share one listening port. Closing the window stops every torrent cleanly; they come back on the next start.
+
+Its state (the torrent list, settings, the DHT table) is kept in `%APPDATA%\com.diphytorrent.app` on Windows and `~/.local/share/com.diphytorrent.app` on Linux. `npm run dev` alone opens the UI in a browser with made-up torrents, for working on the UI.
+
 ## Roadmap
 
 1. ~~Bencode + metainfo + info hash~~
@@ -62,7 +81,7 @@ Check the printed info hash against qBittorrent (torrent Properties → General 
 7. ~~PEX (BEP 11)~~ · ~~Magnet links (BEP 9) + DHT (BEP 5, BEP 32)~~
 7b. ~~Protocol encryption (MSE/PE)~~
 8. µTP (BEP 29)
-9. Tauri desktop app + web UI
+9. ~~Tauri desktop app~~ · web UI
 10. BitTorrent v2 (BEP 52)
 
 ## Design notes

@@ -1,0 +1,25 @@
+[package]
+name = "diphy-api"
+description = "What the Diphytorrent front ends call: JSON-ready views, settings, actions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+diphy-client.workspace = true
+diphy-core.workspace = true
+diphy-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+bencode.workspace = true
+sha1.workspace = true
+getrandom.workspace = true
