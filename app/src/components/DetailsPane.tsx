@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { formatBytes, formatRatio, stateLabel } from "../format";
+import { canPause, formatBytes, formatRatio, stateLabel } from "../format";
 import type { Details } from "../types";
 import { IconFolder } from "./Icons";
 
@@ -136,7 +136,15 @@ export function DetailsPane({ d, count, onOpenFolder, onCopy }: Props) {
                   <tr key={`${tr.url} ${tr.route}`}>
                     <td className="mono">{tr.url}</td>
                     <td>{tr.route === "ipv4" ? "IPv4" : "Default"}</td>
-                    <td className={tr.ok ? "ok" : "error-text"}>{tr.ok ? "Working" : tr.error}</td>
+                    <td className={tr.status === "working" ? "ok" : tr.status === "error" ? "error-text" : "muted"}>
+                      {tr.status === "working"
+                        ? "Working"
+                        : tr.status === "error"
+                          ? tr.error
+                          : canPause(d.torrent)
+                            ? "Updating…"
+                            : ""}
+                    </td>
                     <td className="num">{tr.peers ?? ""}</td>
                     <td className="num">{tr.seeders ?? ""}</td>
                     <td className="num">{tr.leechers ?? ""}</td>
@@ -145,7 +153,7 @@ export function DetailsPane({ d, count, onOpenFolder, onCopy }: Props) {
               </tbody>
             </table>
           ) : (
-            <div className="muted pad">No tracker has answered yet (or this torrent has none: peers come from the DHT).</div>
+            <div className="muted pad">This torrent has no trackers: its peers come from the DHT and from other peers.</div>
           ))}
       </div>
     </section>

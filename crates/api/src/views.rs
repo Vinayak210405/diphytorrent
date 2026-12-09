@@ -55,7 +55,8 @@ pub struct TrackerView {
     pub url: String,
     /// "default" or "ipv4"
     pub route: &'static str,
-    pub ok: bool,
+    /// "pending" (not heard from yet), "working" or "error"
+    pub status: &'static str,
     pub peers: Option<usize>,
     pub error: Option<String>,
     pub seeders: Option<u64>,
@@ -164,9 +165,13 @@ impl From<&TorrentDetails> for DetailsView {
                         Route::Default => "default",
                         Route::Ipv4 => "ipv4",
                     },
-                    ok: t.result.is_ok(),
-                    peers: t.result.as_ref().ok().copied(),
-                    error: t.result.as_ref().err().cloned(),
+                    status: match &t.result {
+                        None => "pending",
+                        Some(Ok(_)) => "working",
+                        Some(Err(_)) => "error",
+                    },
+                    peers: t.result.clone().and_then(Result::ok),
+                    error: t.result.clone().and_then(Result::err),
                     seeders: t.seeders,
                     leechers: t.leechers,
                 })

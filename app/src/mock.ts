@@ -151,7 +151,7 @@ export function mockBackend(initial: Torrent[] = sampleTorrents()): MockBackend 
           {
             url: "http://bttracker.debian.org:6969/announce",
             route: "default",
-            ok: true,
+            status: "working",
             peers: 50,
             error: null,
             seeders: 1203,
@@ -160,9 +160,18 @@ export function mockBackend(initial: Torrent[] = sampleTorrents()): MockBackend 
           {
             url: "udp://tracker.opentrackr.org:1337/announce",
             route: "ipv4",
-            ok: false,
+            status: "error",
             peers: null,
             error: "timed out",
+            seeders: null,
+            leechers: null,
+          },
+          {
+            url: "udp://tracker.example.org:6969/announce",
+            route: "default",
+            status: "pending",
+            peers: null,
+            error: null,
             seeders: null,
             leechers: null,
           },

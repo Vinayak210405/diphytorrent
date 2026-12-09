@@ -514,6 +514,9 @@ pub async fn download_with(
                 shared.complete.store(true, Ordering::Relaxed);
                 let have = shared.picker.lock().expect("picker lock").have().clone();
                 save_resume(&storage, &resume_file, info_hash, &have, &file_sizes).await?;
+                // With up-to-date counts: a torrent that starts complete
+                // must not show as a seed with nothing yet.
+                fill_progress(&mut progress, &shared, &hash_failures, &peers, active.len());
                 progress.phase = Phase::Seeding;
                 let _ = progress_tx.send(progress.clone());
             }

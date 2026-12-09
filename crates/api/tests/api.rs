@@ -91,7 +91,7 @@ async fn the_app_flow_and_its_json() {
         .add(
             vec![
                 tpath.to_string_lossy().into_owned(),
-                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Some%20Album"
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Some%20Album&tr=wss%3A%2F%2Ftracker.example%2Fannounce"
                     .into(),
                 root.join("missing.torrent").to_string_lossy().into_owned(),
                 "magnet:?dn=no-hash".into(),
@@ -115,6 +115,30 @@ async fn the_app_flow_and_its_json() {
         .add(vec![tpath.to_string_lossy().into_owned()], None, false)
         .await;
     assert_eq!(again.failed[0].1, "That torrent is already in the list.");
+
+    // Trackers are listed from the start, before any has answered (a dead
+    // one can take many seconds to fail, e.g. on Windows); one we can't
+    // talk to says so straight away.
+    let d = serde_json::to_value(api.details(&id).await.unwrap()).unwrap();
+    assert_eq!(
+        d["trackers"][0]["url"],
+        json!("http://127.0.0.1:1/announce")
+    );
+    let s = d["trackers"][0]["status"].clone();
+    assert!(s == json!("pending") || s == json!("error"), "{s}");
+    let d = serde_json::to_value(api.details(&magnet_id).await.unwrap()).unwrap();
+    assert_eq!(
+        d["trackers"],
+        json!([{
+            "url": "wss://tracker.example/announce",
+            "route": "default",
+            "status": "error",
+            "peers": null,
+            "error": "not supported (only http, https and udp trackers are)",
+            "seeders": null,
+            "leechers": null
+        }])
+    );
 
     wait_state(&api, &id, "seeding").await;
     let list = api.list().await;
@@ -183,8 +207,8 @@ async fn the_app_flow_and_its_json() {
             .starts_with("magnet:?xt=urn:btih:")
     );
     // The tracker (nothing listens there) shows up as failing, with its error.
-    for _ in 0..100 {
-        if !api.details(&id).await.unwrap().trackers.is_empty() {
+    for _ in 0..300 {
+        if api.details(&id).await.unwrap().trackers[0].status != "pending" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -194,10 +218,10 @@ async fn the_app_flow_and_its_json() {
     assert_eq!(
         keys(tr),
         set(&[
-            "url", "route", "ok", "peers", "error", "seeders", "leechers"
+            "url", "route", "status", "peers", "error", "seeders", "leechers"
         ])
     );
-    assert_eq!(tr["ok"], json!(false));
+    assert_eq!(tr["status"], json!("error"));
     assert!(tr["error"].is_string());
     // The magnet torrent has no files yet.
     let md = serde_json::to_value(api.details(&magnet_id).await.unwrap()).unwrap();

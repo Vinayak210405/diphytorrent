@@ -22,6 +22,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
+use diphy_tracker::{TrackerKind, tracker_kind};
+
 use crate::dht::DhtNodes;
 use crate::events::{Event, Events, Route};
 use crate::router::Router;
@@ -119,8 +121,9 @@ pub struct TorrentStatus {
 pub struct TrackerStatus {
     pub url: String,
     pub route: Route,
-    /// `Ok(peers)` or the error.
-    pub result: Result<usize, String>,
+    /// `None` until the tracker has answered (or failed) for the first
+    /// time; then `Ok(peers)` or the error.
+    pub result: Option<Result<usize, String>>,
     pub seeders: Option<u64>,
     pub leechers: Option<u64>,
 }
@@ -529,7 +532,15 @@ impl Client {
         let e = torrents.get(id)?;
         let status = status_of(e);
         let meta = e.live.meta.lock().expect("meta lock").clone();
-        let trackers = e
+        // Every tracker the torrent has, straight away (a dead one can take
+        // many seconds to fail); a magnet's are carried into its metadata.
+        let mut known = meta.as_ref().map(Metainfo::trackers).unwrap_or_default();
+        for t in e.magnet.iter().flat_map(|mg| &mg.trackers) {
+            if !known.contains(t) {
+                known.push(t.clone());
+            }
+        }
+        let answered = e
             .live
             .trackers
             .lock()
@@ -537,6 +548,7 @@ impl Client {
             .values()
             .cloned()
             .collect();
+        let trackers = tracker_list(&known, answered);
         let magnet = match &meta {
             Some(m) => Magnet {
                 info_hash: m.info_hash,
@@ -609,6 +621,31 @@ impl Client {
     }
 }
 
+/// The torrent's trackers in its own order: each with what it last said
+/// (one line per route it was tried on), or as not heard from yet.
+fn tracker_list(known: &[String], mut answered: Vec<TrackerStatus>) -> Vec<TrackerStatus> {
+    let mut out = Vec::new();
+    for url in known {
+        let (mine, rest): (Vec<_>, Vec<_>) = answered.into_iter().partition(|t| &t.url == url);
+        answered = rest;
+        if mine.is_empty() {
+            let result = (tracker_kind(url) == TrackerKind::Unsupported)
+                .then(|| Err("not supported (only http, https and udp trackers are)".to_string()));
+            out.push(TrackerStatus {
+                url: url.clone(),
+                route: Route::Default,
+                result,
+                seeders: None,
+                leechers: None,
+            });
+        } else {
+            out.extend(mine);
+        }
+    }
+    out.extend(answered);
+    out
+}
+
 fn on_event(live: &Live, ev: Event) {
     match ev {
         Event::TrackerOk {
@@ -623,7 +660,7 @@ fn on_event(live: &Live, ev: Event) {
                 TrackerStatus {
                     url,
                     route,
-                    result: Ok(peers),
+                    result: Some(Ok(peers)),
                     seeders,
                     leechers,
                 },
@@ -638,7 +675,7 @@ fn on_event(live: &Live, ev: Event) {
                 TrackerStatus {
                     url,
                     route,
-                    result: Err(error),
+                    result: Some(Err(error)),
                     seeders,
                     leechers,
                 },

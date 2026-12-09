@@ -47,7 +47,10 @@ describe("the torrent list", () => {
     // Sort by size, largest first (click twice).
     await user.click(screen.getByRole("columnheader", { name: /Size/ }));
     await user.click(screen.getByRole("columnheader", { name: /Size/ }));
-    const names = screen.getAllByRole("row").slice(1).map((r) => r.cells[0].textContent);
+    const names = screen
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => (r as HTMLTableRowElement).cells[0].textContent);
     expect(names[0]).toBe("ubuntu-26.04.1-desktop-amd64.iso");
     expect(names.at(-1)).toBe("Big Buck Bunny");
   });
@@ -181,11 +184,22 @@ describe("details", () => {
     await user.click(within(pane).getByRole("tab", { name: /Trackers/ }));
     expect(within(pane).getByText("Working")).toBeInTheDocument();
     expect(within(pane).getByText("timed out")).toBeInTheDocument();
+    // Not heard from yet: updating while the torrent runs.
+    expect(within(pane).getByText("Updating…")).toBeInTheDocument();
     // Two selected: a summary instead.
     await user.keyboard("{Control>}");
     await user.click(row("photos-backup"));
     await user.keyboard("{/Control}");
     expect(await screen.findByText("2 torrents selected")).toBeInTheDocument();
+  });
+
+  it("a paused torrent's unanswered tracker isn't shown as updating", async () => {
+    const { user } = await setup();
+    await user.click(row("linux-kernel-sources.tar.xz"));
+    const pane = await screen.findByRole("region", { name: "Torrent details" });
+    await user.click(within(pane).getByRole("tab", { name: /Trackers/ }));
+    expect(within(pane).getByText("udp://tracker.example.org:6969/announce")).toBeInTheDocument();
+    expect(within(pane).queryByText("Updating…")).not.toBeInTheDocument();
   });
 
   it("a magnet still fetching its metadata says so", async () => {

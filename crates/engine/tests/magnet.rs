@@ -189,6 +189,14 @@ async fn wait_seeding(e: &mut Engine) {
             _ = tokio::time::sleep_until(deadline) => panic!("seed never started seeding"),
         }
     }
+    // The first report as a seed already counts everything it has.
+    let p = e.progress.borrow();
+    assert!(
+        p.total_bytes > 0 && p.bytes_have == p.total_bytes,
+        "a seed reported {} of {} bytes",
+        p.bytes_have,
+        p.total_bytes
+    );
 }
 
 async fn stop(e: Engine) -> Summary {

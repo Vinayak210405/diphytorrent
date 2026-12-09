@@ -47,7 +47,8 @@ export interface FileView {
 export interface TrackerView {
   url: string;
   route: "default" | "ipv4";
-  ok: boolean;
+  /** "pending": not heard from yet. */
+  status: "pending" | "working" | "error";
   peers: number | null;
   error: string | null;
   seeders: number | null;
