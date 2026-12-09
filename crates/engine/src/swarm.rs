@@ -4,7 +4,7 @@
 //! whether they came from an HTTP tracker, a UDP tracker, the DHT or PEX.
 
 use diphy_core::Metainfo;
-use diphy_peer::{Bitfield, Encryption};
+use diphy_peer::{Bitfield, Encryption, MseStream};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -266,6 +266,21 @@ struct PeerEntry {
     failures: u32,
 }
 
+/// Where incoming peer connections come from.
+pub enum Listen {
+    /// Outgoing connections only.
+    None,
+    /// Our own listening sockets (see [`crate::listen::bind`]).
+    Sockets(Vec<TcpListener>),
+    /// Connections accepted by a listener shared by several torrents and
+    /// already routed to this one (see the client crate). `port` is that
+    /// listener's port, which we tell peers.
+    Routed {
+        rx: mpsc::Receiver<(MseStream<TcpStream>, SocketAddr)>,
+        port: u16,
+    },
+}
+
 /// Download `meta` into `out_dir`, uploading to peers along the way.
 /// Returns when the torrent is complete (or, with `cfg.seed`, only when
 /// `shutdown` becomes true). Resume data is saved either way.
@@ -278,10 +293,40 @@ pub async fn download(
     out_dir: &Path,
     our_id: [u8; 20],
     cfg: EngineConfig,
+    peer_rx: mpsc::Receiver<SocketAddr>,
+    shutdown: watch::Receiver<bool>,
+    progress_tx: watch::Sender<Progress>,
+    listeners: Vec<TcpListener>,
+) -> Result<Summary, EngineError> {
+    let listen = if listeners.is_empty() {
+        Listen::None
+    } else {
+        Listen::Sockets(listeners)
+    };
+    download_with(
+        meta,
+        out_dir,
+        our_id,
+        cfg,
+        peer_rx,
+        shutdown,
+        progress_tx,
+        listen,
+    )
+    .await
+}
+
+/// [`download`], with any [`Listen`] source of incoming connections.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_with(
+    meta: &Metainfo,
+    out_dir: &Path,
+    our_id: [u8; 20],
+    cfg: EngineConfig,
     mut peer_rx: mpsc::Receiver<SocketAddr>,
     mut shutdown: watch::Receiver<bool>,
     progress_tx: watch::Sender<Progress>,
-    listeners: Vec<TcpListener>,
+    listen: Listen,
 ) -> Result<Summary, EngineError> {
     let started = Instant::now();
     let info = &meta.info;
@@ -361,10 +406,17 @@ pub async fn download(
     );
     let (verify_tx, verify_rx) = mpsc::unbounded_channel();
     let (pex_tx, mut pex_rx) = mpsc::unbounded_channel::<SocketAddr>();
-    let listen_port = listeners
-        .first()
-        .and_then(|l| l.local_addr().ok())
-        .map(|a| a.port());
+    let (listeners, mut routed_rx, listen_port) = match listen {
+        Listen::None => (Vec::new(), None, None),
+        Listen::Sockets(l) => {
+            let port = l
+                .first()
+                .and_then(|l| l.local_addr().ok())
+                .map(|a| a.port());
+            (l, None, port)
+        }
+        Listen::Routed { rx, port } => (Vec::new(), Some(rx), Some(port)),
+    };
     let shared = Arc::new(Shared {
         info_hash,
         our_id,
@@ -522,6 +574,22 @@ pub async fn download(
                     });
                 }
             }
+            r = async { routed_rx.as_mut().expect("checked").recv().await }, if routed_rx.is_some() => match r {
+                Some((stream, addr)) => {
+                    if active.len() < cfg.max_peers + 5 {
+                        let key = next_key;
+                        next_key += 1;
+                        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+                        shared.sessions.lock().expect("sessions lock").insert(key, ctrl_tx);
+                        let sh = shared.clone();
+                        active.spawn(async move {
+                            let (exit, stats) = session::run(Origin::Routed(Box::new(stream), addr), key, sh, ctrl_rx).await;
+                            (key, addr, exit, stats)
+                        });
+                    }
+                }
+                None => routed_rx = None,
+            },
             a = peer_rx.recv(), if peer_rx_open => match a {
                 Some(addr) => add_candidate(&mut peers, &mut queues, addr),
                 None => peer_rx_open = false,

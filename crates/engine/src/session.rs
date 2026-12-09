@@ -9,7 +9,7 @@ use diphy_peer::ext::{
 };
 use diphy_peer::metadata::{MetadataMsg, num_pieces, piece_range};
 use diphy_peer::{
-    BLOCK_SIZE, Bitfield, Handshake, Message, OurExtensions, PeerConn, PeerError, mse,
+    BLOCK_SIZE, Bitfield, Handshake, Message, MseStream, OurExtensions, PeerConn, PeerError, mse,
 };
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -75,12 +75,15 @@ pub enum Origin {
     Outgoing(SocketAddr),
     /// The peer dialled our listener.
     Incoming(TcpStream, SocketAddr),
+    /// The peer dialled a listener shared by several torrents, which has
+    /// already done any MSE handshake and picked this torrent.
+    Routed(Box<MseStream<TcpStream>>, SocketAddr),
 }
 
 impl Origin {
     pub fn addr(&self) -> SocketAddr {
         match self {
-            Origin::Outgoing(a) | Origin::Incoming(_, a) => *a,
+            Origin::Outgoing(a) | Origin::Incoming(_, a) | Origin::Routed(_, a) => *a,
         }
     }
 }
@@ -193,6 +196,9 @@ pub(crate) async fn run(
                 Ok(s) => PeerConn::accept_handshake(s, &ours, n, cfg.handshake_timeout).await,
                 Err(e) => return (Exit::Error(e), stats),
             }
+        }
+        Origin::Routed(stream, _) => {
+            PeerConn::accept_handshake(*stream, &ours, n, cfg.handshake_timeout).await
         }
     };
     let conn = match conn {

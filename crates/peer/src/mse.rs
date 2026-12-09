@@ -441,11 +441,25 @@ pub async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
 /// first bytes of the connection, read to tell MSE from plain BitTorrent.
 /// The initial payload A sent, if any, is read first from the stream.
 pub async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
-    mut s: S,
+    s: S,
     already_read: Vec<u8>,
     info_hash: &[u8; 20],
     allowed: u32,
 ) -> Result<MseStream<S>, PeerError> {
+    respond_any(s, already_read, std::slice::from_ref(info_hash), allowed)
+        .await
+        .map(|(stream, _)| stream)
+}
+
+/// [`respond`] for a listener shared by several torrents: the peer's
+/// `req2` hash says which of `info_hashes` it wants (the info hash itself
+/// never crosses the wire). Returns the stream and that info hash.
+pub async fn respond_any<S: AsyncRead + AsyncWrite + Unpin>(
+    mut s: S,
+    already_read: Vec<u8>,
+    info_hashes: &[[u8; 20]],
+    allowed: u32,
+) -> Result<(MseStream<S>, [u8; 20]), PeerError> {
     let mut buf = already_read;
     fill(&mut s, &mut buf, KEY_LEN).await?;
     let keys = KeyPair::generate();
@@ -460,16 +474,17 @@ pub async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     let req1 = sha1(&[b"req1", &secret]);
     let mut pos = sync_on(&mut s, &mut buf, KEY_LEN, &req1).await?;
     fill(&mut s, &mut buf, pos + 20).await?;
-    let req2 = sha1(&[b"req2", info_hash]);
     let req3 = sha1(&[b"req3", &secret]);
     let wanted = buf[pos..pos + 20]
         .iter()
         .zip(req3.iter())
         .map(|(a, b)| a ^ b)
         .collect::<Vec<u8>>();
-    if wanted != req2 {
-        return Err(PeerError::InfoHashMismatch);
-    }
+    let info_hash = *info_hashes
+        .iter()
+        .find(|h| sha1(&[b"req2", h.as_slice()]) == wanted[..])
+        .ok_or(PeerError::InfoHashMismatch)?;
+    let info_hash = &info_hash;
     pos += 20;
 
     let mut dec = Rc4::for_mse(b"keyA", &secret, info_hash);
@@ -511,7 +526,7 @@ pub async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     if rc4 {
         dec.apply(&mut rest[ia_len..]);
     }
-    Ok(MseStream {
+    let stream = MseStream {
         inner: s,
         dec: rc4.then_some(dec),
         enc: rc4.then_some(enc),
@@ -520,7 +535,14 @@ pub async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         out: Vec::new(),
         out_pos: 0,
         obfuscated: true,
-    })
+    };
+    Ok((stream, *info_hash))
+}
+
+/// Do these first bytes of a connection start a plaintext BitTorrent
+/// handshake (as opposed to MSE)?
+pub fn is_plaintext_start(first: &[u8]) -> bool {
+    first.len() >= 20 && first[0] == 19 && &first[1..20] == PROTOCOL
 }
 
 /// Dial a peer with the given encryption policy. With `Prefer`, a peer
